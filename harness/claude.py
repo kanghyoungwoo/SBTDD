@@ -113,6 +113,9 @@ def invoke_claude(root, context, directory, timeout):
     if context["phase"] == "spec":
         from .spec import SPEC_INSTRUCTIONS, SPEC_SCHEMA, validate_spec
         schema, validate, instructions = SPEC_SCHEMA, validate_spec, SPEC_INSTRUCTIONS
+    elif context["phase"] in ("qa", "qa_judge"):
+        from .auto import PHASES
+        instructions, schema, validate = PHASES[context["phase"]]
     else:
         schema = DESIGN_SCHEMA if context["phase"] == "design" else REVIEW_SCHEMA
         validate = validate_design if context["phase"] == "design" else validate_review

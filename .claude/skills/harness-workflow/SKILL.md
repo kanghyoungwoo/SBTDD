@@ -38,6 +38,21 @@ BRIEF.md, SPEC.md and scenario assertions for unconfirmed assumptions before sta
 If implementation was requested and the contract matches the user intent, continue with the
 returned `next_command`. With multiple requirements, process the selected IDs sequentially.
 
+## End to end
+
+When the user wants the whole job done from a brief, run `auto` instead of `init` plus `agent`:
+
+```text
+python -B -m harness --root PROJECT doctor
+python -B -m harness --root PROJECT auto --brief ABSOLUTE_BRIEF_PATH
+```
+
+`auto` runs init with the Codex spec review, every requirement through `agent`, independent
+Claude QA that never sees the implementation, and a read-only Claude judgment of each QA failure
+based on the brief. To keep one human checkpoint, run `init`, let the user confirm SPEC.md, then
+run `auto` without `--brief`. After a stop, rerun `auto` without `--brief`; it re-verifies the
+current files and continues. Never edit QA modules, discarded tests or judgments to get a pass.
+
 ## Existing project
 
 ```text
@@ -69,6 +84,11 @@ a new invocation starts with fresh verification of the current files.
 | `invalid_response` | One format-only repair has already been attempted. Inspect original logs and `repair/`; do not blindly repeat implementation. |
 | `agent_exit`, `agent_timeout`, `verification_setup` | Read phase logs or the verification record, then use doctor for local setup issues. Do not loop on authentication, usage limits or timeouts. |
 | `no_progress`, `attempt_limit`, `review_rejected` | Explain remaining failed checks or actionable review findings; do not keep extending the attempt limit without addressing the cause. |
+| `spec_rejected` | Show the last spec review findings and clarify the brief with the user before a new init. |
+| `qa_question` | Present the judge's question with the related brief text; after the user clarifies BRIEF.md, rerun `auto`. |
+| `qa_rejected` | Show the discarded QA modules and the quoted brief sentences; QA and the brief disagreed twice, so ask the user. |
+| `qa_rollback_limit`, `final_verification` | Explain the remaining QA failures and judgments; do not raise `--max-attempts` without addressing the cause. |
+| `inputs_changed` | Show `changed_files` and find what changed files during the run before rerunning. |
 
 Exit codes are 0 for success/ready, 1 for incomplete work or needed input, and 2 for errors.
 `status` reports historical test evidence, not a fresh independent QA verdict. Run checks again

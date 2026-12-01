@@ -1,10 +1,11 @@
-# SDD · BDD · TDD Harness 명세 v0.4
+# SDD · BDD · TDD Harness 명세 v0.5
 
 ## 목적과 범위
 
 요구사항(SDD), 비즈니스 시나리오(BDD), 테스트 실행 결과를 연결한다.
 개발자와 AI 실행기는 같은 CLI와 JSON 결과를 사용한다.
 이번 버전은 로컬 단일 실행과 Claude 설계·검토, Codex 구현을 통한 요구사항 하나의 개발 루프를 대상으로 한다.
+auto는 이 루프를 모든 요구사항, 독립 QA와 읽기 전용 판정으로 이어 brief부터 완료까지 실행한다.
 
 Python 3.11 이상과 표준 라이브러리로 구현한다. 프로젝트별 계약은
 `harness.json`에 저장한다. 기존 명세를 기준으로 Claude가 구현 계획과 결과를 검토한다.
@@ -18,7 +19,7 @@ Python 3.11 이상과 표준 라이브러리로 구현한다. 프로젝트별 �
   도메인 경로는 프로젝트 내부의 추적 입력이며 `agent`가 있으면 `agent.code_paths` 안에 있다.
 - SDD: `requirements`에 고유 ID와 요구사항 설명을 기록한다.
 - BDD: `scenarios`에 고유 ID, 연결된 요구사항 ID 하나, Given/When/Then을 기록한다.
-- 테스트: `checks`에 고유 ID, `acceptance` 또는 `unit` 종류, 시나리오 ID 목록,
+- 테스트: `checks`에 고유 ID, `acceptance`·`unit` 또는 auto가 등록하는 `qa` 종류, 시나리오 ID 목록,
   실행 명령을 기록한다. 여러 시나리오에서 하나의 검사를 공유할 수 있다.
 - 모든 요구사항은 시나리오를 가져야 하며, 모든 시나리오는 적어도 하나의
   acceptance 검사를 가져야 한다. unit 검사만으로 BDD 검증을 대체하지 않는다.
@@ -39,6 +40,9 @@ Given/When/Then의 원본은 JSON이다. 별도 Gherkin 사본이나 파서를 �
 | REQ-AGENT | 요구사항 하나를 선택해 테스트·구현·회귀 검증을 수행하고, 제한된 재시도와 중단 이유를 기록한다. |
 | REQ-ROLES | Claude 설계 → Codex 구현 → CLI 검증 → Claude 검토를 연결하고, 검사와 검토가 모두 통과해야 완료한다. |
 | REQ-INIT | 빈 프로젝트의 자연어 요구를 명세·BDD·미구현 API·실패 테스트로 변환하고 기존 개발 루프에 연결한다. |
+| REQ-DOMAINS | 선택적인 도메인으로 요구사항을 묶고, 선택한 요구사항의 도메인 코드 경로로 AI 구현·검토 범위를 제한한다. |
+| REQ-SPEC-REVIEW | Codex가 brief 기준으로 명세를 읽기 전용 검수하고, 승인 전에는 scaffold를 시작하지 않는다. |
+| REQ-AUTO | brief에서 모든 요구사항 개발, 독립 QA, brief 근거의 읽기 전용 판정을 거쳐 완료하거나 근거와 함께 멈춘다. |
 
 ## CLI 계약
 
@@ -107,6 +111,13 @@ domain을 지정한다. design에는 도메인 용어집과 도메인 간 공개
 needs_input이다. 소스 코드는 생성하지 않는다. 요구사항·시나리오 연결은 기존 CLI의
 계약 검증을 재사용한다. 시나리오마다 CHK-NNN과 tests/test_scenario_NNN.py를 대응시키고
 고정된 unittest discover 명령을 하네스가 생성한다. 모델이 검사 명령을 지정하지 않는다.
+
+하네스가 초안 계약을 만들고 검사한 뒤 Codex가 read-only sandbox에서 brief 기준으로 명세를
+검수한다. 응답은 verdict(approved/changes_requested/needs_input)/summary/question/
+findings(target/issue/change)다. changes_requested면 Claude가 previous_spec과 review를 받아
+명세를 다시 쓰고 하네스가 초안을 다시 만든다. 3라운드 안에 승인되지 않으면
+failed(spec_rejected), needs_input이면 질문과 함께 scaffold 전에 중단한다.
+검수자가 초안을 수정하면 scope_changed다.
 
 초안은 `.harness/init-runs/<session-id>/draft/`에서 생성한다. BRIEF.md는 입력의 사본,
 SPEC.md는 설계·요구사항·BDD의 문서, harness.json은 실행 가능한 계약이다. 추적 입력은
@@ -211,6 +222,7 @@ agent 실행의 run.json과 연결된 파일 상태에만 유효하며 변조 �
 
 Codex 호출은 저장된 로그인과 모델 설정을 사용한다. workspace-write sandbox와
 approval=never로 실행하므로 추가 권한이 필요한 작업은 실행기가 임의로 허용하지 않는다.
+init의 명세 검수는 read-only sandbox로 실행한다.
 프로젝트가 Git 저장소가 아닌 예제도 지원하며, CLI가 요구하는 저장소 확인은 명시적으로
 생략한다. AI 프로세스의 시간 초과 시 프로세스 트리 종료를 시도하고 자동 재시도하지 않는다.
 Claude는 저장된 로그인을 사용하며 --safe-mode, 읽기 도구 Read/Glob/Grep만 제공,
@@ -221,6 +233,43 @@ Codex 응답은 `outcome`(continue/needs_input), `summary`, `question`, `red_che
 질문은 needs_input일 때 필수이며, 테스트 단계의 continue는 실패 검사 ID를 포함해야 한다.
 실제 실패를 assertion 오류로 해석하는 판단은 여전히 모델과 검토자의 책임이다.
 실행기는 테스트 단계와 구현 단계를 분리하고 관측된 실패·통과를 기록한다.
+
+## 자동 실행 계약
+
+```text
+python -m harness --root PROJECT auto [--brief FILE] [--max-attempts 3] [--timeout-seconds 300]
+```
+
+`--brief`가 있으면 빈 프로젝트에 init을 실행하고, 없으면 init으로 만든 프로젝트(ready 기록,
+BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
+
+1. 개발: 전체 검사를 한 번 실행한 뒤 계약 순서대로 요구사항마다 agent를 명시적으로 실행한다.
+   현재 통과하고 이전 agent 실행이 passed인 요구사항은 건너뛴다. agent가 passed가 아니면
+   그 결과로 중단한다.
+2. 독립 QA: QA 검사가 없는 요구사항마다 Claude가 `qa/test_qa_NNN.py` 모듈 하나를 JSON으로
+   반환하고 하네스가 저장한다. Claude의 작업 폴더에는 BRIEF.md, SPEC.md와 init 초안의 src
+   stub만 둔다. 하네스는 각 모듈을 `CHK-QA-NNN` 명령으로 실행하고, 실행 중 프로젝트 파일이
+   바뀌면 inputs_changed, 증거가 바뀌면 무결성 표시와 함께 evidence_changed로 중단한다.
+3. 등록: 통과한 모듈은 해당 요구사항의 모든 시나리오에 연결한 `qa` 검사로 계약에 추가하고
+   inputs에 `qa`를 추가한다. 계약 변경과 QA 모듈 폐기는 하네스만 수행한다.
+4. 판정: 실패한 모듈은 Claude가 읽기 전용으로 판정한다. 작업 폴더에는 QA와 같은 파일과
+   실패한 모듈만 있고 구현은 없다. 응답은 summary/question/verdicts(check/verdict/brief_quote/
+   reason)이며 실패 검사마다 verdict가 정확히 하나다. 판정 근거는 SPEC이 아니라 brief이고,
+   implementation_defect와 qa_error의 brief_quote는 공백을 무시하고 BRIEF.md에 있어야 한다.
+   어긋나면 invalid_response다. Codex는 판정하지 않는다.
+   - needs_input: 질문과 함께 needs_input(qa_question)으로 중단한다.
+   - qa_error: 모듈을 `discarded/`에 보존하고 삭제한 뒤, 이전 내용과 판정을 다음 QA 작성에
+     전달한다. 같은 검사가 한 실행에서 두 번 qa_error면 needs_input(qa_rejected)이다.
+   - implementation_defect: 검사를 계약에 등록한 뒤 해당 요구사항의 agent를 다시 실행한다.
+     롤백 라운드는 --max-attempts까지이며 넘으면 failed(qa_rollback_limit)다.
+5. 모든 요구사항에 QA 검사가 등록되면 전체 검사를 실행해 passed면 passed(qa_verified),
+   아니면 failed(final_verification)다.
+
+`.harness/auto-runs/<session-id>/run.json`에 init 기록, 요구사항별 agent 기록, QA 라운드별
+작성·실행 결과·등록·판정·폐기와 롤백 횟수를 저장한다. 라운드 폴더에는 QA와 판정의 작업 폴더,
+AI 호출 자료, QA 실행 결과를 둔다. 다시 실행하면 현재 파일에서 재검증하고, 등록되지 않은
+QA 모듈부터 다시 판정한다. qa_error 횟수는 실행마다 새로 센다. 작업 폴더 제한은 입력 파일을
+고르는 방식이며 OS 격리가 아니다.
 
 ## 검증 기준과 다음 단계
 
@@ -233,4 +282,5 @@ Codex와 Claude 어댑터는 인자·표준 입력·구조화된 응답·오류 
 역할별 실행 순서, 거절 후 재검증, 질문·보호 파일·입력 변경 중단을 검증한다.
 별도 재고 예제에서 실제 Claude 설계·검토와 Codex 구현 연결을 확인한다. 외부 모델을 사용하는 검사는 기본 테스트 실행에 포함하지 않는다.
 
-기존 프로젝트의 명세 병합, 다른 언어의 초기 템플릿, 세션 재개, 변경 파일별 영향 분석은 v0.4 범위에 포함하지 않는다.
+기존 프로젝트의 명세 병합, 다른 언어의 초기 템플릿, 세션 재개, 변경 파일별 영향 분석,
+문서화(wiki) 단계는 v0.5 범위에 포함하지 않는다.

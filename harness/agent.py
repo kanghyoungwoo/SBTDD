@@ -143,11 +143,17 @@ def invoke_codex(root, context, directory, timeout):
     executable = shutil.which("codex")
     if executable is None:
         raise AgentError("agent_missing", "Codex CLI is not on PATH. Install it and run 'codex login'.")
-    instructions = SCAFFOLD_INSTRUCTIONS if context["phase"] == "scaffold" else INSTRUCTIONS
+    if context["phase"] == "spec_review":
+        from .spec import SPEC_REVIEW_INSTRUCTIONS, SPEC_REVIEW_SCHEMA, validate_spec_review
+        instructions, schema, validate, sandbox = (SPEC_REVIEW_INSTRUCTIONS, SPEC_REVIEW_SCHEMA,
+                                                   validate_spec_review, "read-only")
+    else:
+        instructions = SCAFFOLD_INSTRUCTIONS if context["phase"] == "scaffold" else INSTRUCTIONS
+        schema, validate, sandbox = RESPONSE_SCHEMA, validate_response, "workspace-write"
     prompt = instructions + "\nContext:\n" + json.dumps(context, ensure_ascii=False, indent=2)
     (directory / "prompt.txt").write_text(prompt, encoding="utf-8")
-    write_json(directory / "schema.json", RESPONSE_SCHEMA)
-    command = [executable, "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
+    write_json(directory / "schema.json", schema)
+    command = [executable, "--ask-for-approval", "never", "exec", "--sandbox", sandbox,
                "--ephemeral", "--skip-git-repo-check", "--color", "never",
                "--output-schema", str(directory / "schema.json"), "-"]
     output = run_process(root, command, prompt, directory, timeout, "Codex")
@@ -156,8 +162,8 @@ def invoke_codex(root, context, directory, timeout):
         readonly[readonly.index("--sandbox") + 1] = "read-only"
         return run_process(root, readonly, prompt, folder, timeout, "Codex response repair")
 
-    response = parse_with_repair(root, output, lambda text: validate_response(json.loads(text)),
-                                 repair, directory, RESPONSE_SCHEMA)
+    response = parse_with_repair(root, output, lambda text: validate(json.loads(text)),
+                                 repair, directory, schema)
     write_json(directory / "response.json", response)
     return response
 

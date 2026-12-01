@@ -29,6 +29,8 @@ Harness는 세 가지 개발 방식을 연결해 이 확인 과정을 명시적�
 - 입력 파일의 해시를 비교해 이전 결과가 오래되었는지 확인
 - 자연어 요구사항으로 빈 Python 프로젝트의 명세·BDD·API 뼈대·테스트 생성
 - Claude 설계 → Codex 테스트·구현 → CLI 검증 → Claude 검토 실행
+- Codex가 brief 기준으로 명세를 읽기 전용 검수하고, 승인될 때까지 Claude가 보완
+- `auto`: brief 하나로 모든 요구사항 개발 → 구현을 보지 않는 독립 QA → Claude 읽기 전용 판정까지 실행
 - 수정 범위와 증거 변경 감지, 제한된 구현 재시도, 중단 사유 기록
 - CLI·로그인·프로젝트 환경을 확인하는 `doctor`와 Claude Code용 워크플로 스킬
 
@@ -38,7 +40,7 @@ Harness는 세 가지 개발 방식을 연결해 이 확인 과정을 명시적�
 | --- | --- |
 | `check`, `run`, `status` | Python 3.11 이상, 프로젝트 검사 명령에 필요한 도구 |
 | `agent`의 `codex` 흐름 | 위 환경 + 설치·로그인된 Codex CLI |
-| `init`, `agent`의 `claude-codex` 흐름 | 위 환경 + 설치·로그인된 Claude CLI |
+| `init`, `auto`, `agent`의 `claude-codex` 흐름 | 위 환경 + 설치·로그인된 Claude CLI |
 
 Harness의 Python 런타임 의존성은 표준 라이브러리뿐입니다. AI 실행기는 설치된 CLI의 로그인과 모델 설정을 사용합니다. 실제 모델 호출은 해당 계정의 사용량을 소모합니다.
 
@@ -102,9 +104,10 @@ python -B -m harness --root ../NewProject init --brief examples/new_project_brie
 
 1. Claude가 도메인 경계·용어집, 요구사항·설계·Given/When/Then을 구조화합니다. 도메인마다 `src/<패키지>` 코드 경로를 정합니다.
 2. Harness가 `BRIEF.md`, `SPEC.md`, `harness.json`과 시나리오별 검사 명령을 만듭니다.
-3. Codex가 `src/`에 미구현 API 뼈대, `tests/`에 실제 기대 결과를 단정하는 unittest 테스트를 작성합니다.
-4. 공통 CLI가 초안을 검사하고, 모든 시나리오의 테스트가 `src/`의 `NotImplementedError` 때문에 실패하는지 확인합니다.
-5. 조건을 충족한 파일을 대상에 배치하고 `ready`를 반환합니다.
+3. Codex가 brief와 대조해 명세를 읽기 전용으로 검수합니다. 수정 요청이면 Claude가 지적을 반영해 다시 작성하고, 3라운드 안에 승인되지 않으면 `spec_rejected`로 멈춥니다. brief 자체가 모호하면 질문을 반환합니다.
+4. Codex가 `src/`에 미구현 API 뼈대, `tests/`에 실제 기대 결과를 단정하는 unittest 테스트를 작성합니다.
+5. 공통 CLI가 초안을 검사하고, 모든 시나리오의 테스트가 자기 도메인 코드의 `NotImplementedError` 때문에 실패하는지 확인합니다.
+6. 조건을 충족한 파일을 대상에 배치하고 `ready`를 반환합니다.
 
 **`ready`는 구현 준비 완료입니다. 이 시점의 테스트는 의도적으로 실패합니다.** 빈 테스트, import 오류, 테스트 본문의 인위적인 실패, 이미 통과하는 구현은 유효한 초기 Red로 인정하지 않습니다.
 
@@ -132,6 +135,49 @@ python -B -m harness --root ../NewProject status
 `init`은 구현을 자동 시작하지 않습니다. 응답의 `next_command`는 첫 요구사항을 명시적으로 선택하는 실행 명령입니다. 요구사항이 여러 개라면 `agent --requirement ID`로 하나씩 처리합니다.
 
 질문이 반환되면 `question`, `message`, `draft`를 확인하고 요구사항을 보완합니다. 이미 초기화된 프로젝트에는 `init`을 다시 적용하지 않고 기존 계약을 검토한 뒤 `agent`를 사용합니다.
+
+## 끝까지 자동 실행 (`auto`)
+
+brief 하나로 명세부터 독립 QA까지 진행합니다. AI가 사람에게 물어야 하거나 한도를 넘었을 때만 멈춥니다.
+
+```powershell
+python -B -m harness --root ../NewProject auto --brief examples/new_project_brief.md
+```
+
+```mermaid
+flowchart TD
+    A[brief] --> B[init: Claude 명세 ↔ Codex 읽기 전용 검수]
+    B --> C[요구사항마다 agent: 설계·테스트·구현·검증·검토]
+    C --> D[Claude 독립 QA 작성: BRIEF·SPEC·미구현 stub만 봄]
+    D --> E[하네스가 QA 실행]
+    E -->|통과| F[QA 검사를 계약에 등록]
+    E -->|실패| G[Claude 읽기 전용 판정: brief 기준]
+    G -->|구현 결함| H[QA 검사 등록 후 해당 요구사항 agent 재실행]
+    G -->|QA 오류| I[QA 테스트 폐기·기록]
+    G -->|brief 모호| J[needs_input으로 질문]
+    H --> E
+    I --> D
+    F --> K[최종 전체 검증]
+```
+
+1. **명세와 검수:** 위 `init`과 같습니다.
+2. **개발:** 계약 순서대로 요구사항마다 `agent`를 실행합니다. 이미 통과한 요구사항도 Claude 설계·검토를 거칩니다.
+3. **독립 QA:** Claude가 요구사항마다 `qa/test_qa_NNN.py` 하나를 작성합니다. 작업 폴더에는 `BRIEF.md`, `SPEC.md`와 `init`이 만든 미구현 stub만 있어 구현과 기존 테스트를 보지 못합니다. Claude는 파일을 쓰지 않고 코드를 JSON으로 돌려주며, 저장은 하네스가 합니다.
+4. **판정:** 실패한 QA 테스트는 바로 수정 루프로 보내지 않고 Claude의 읽기 전용 판정을 거칩니다. 판정 작업 폴더에도 구현은 없습니다.
+
+판정 규칙은 다음과 같습니다.
+
+- Codex는 판정에 관여하지 않습니다. 고치는 쪽이 "테스트가 틀렸다"고 주장할 수 있으면 독립 QA의 의미가 없어지기 때문입니다.
+- 판정 근거는 SPEC이 아니라 brief입니다. 구현 결함과 QA 오류 판정은 `BRIEF.md`의 문장을 그대로 인용해야 하고, 하네스가 그 문장이 실제로 brief에 있는지 확인합니다(공백은 무시). 없으면 `invalid_response`로 멈춥니다.
+- QA 테스트 폐기와 계약(`harness.json`) 변경은 판정을 받은 하네스만 수행합니다. QA 테스트는 통과했거나 구현 결함으로 판정된 뒤에만 `qa` 종류 검사로 계약에 등록되므로, 판정 없이 수정 루프로 가는 QA 실패는 없습니다.
+- 같은 QA 테스트가 QA 오류로 2번 판정되면 `qa_rejected`, 구현 롤백이 `--max-attempts`(기본 3)를 넘으면 `qa_rollback_limit`으로 멈춥니다.
+- QA 테스트 실행 중 프로젝트 파일이 바뀌면 `inputs_changed`, 증거가 바뀌면 `evidence_changed`로 멈춥니다.
+
+모든 판정은 `.harness/auto-runs/<session-id>/`에 남습니다. 라운드별로 QA와 판정이 본 작업 폴더, AI 응답, QA 실행 결과를 저장하고, 폐기한 테스트는 `discarded/`에 보존합니다. `run.json`의 `qa_rounds`에는 판정·인용 문장·폐기 기록이 들어갑니다.
+
+멈춘 뒤 `--brief` 없이 `auto`를 다시 실행하면 현재 파일을 새로 검증하고 이어갑니다. `agent`로 완료됐고 지금도 통과하는 요구사항은 건너뛰고, 판정을 기다리던 QA 테스트부터 다시 판정합니다. `qa_question`이면 판정 근거인 `BRIEF.md`의 모호한 부분을 보완한 뒤 다시 실행합니다. QA 오류 횟수는 실행마다 새로 셉니다.
+
+사람 확인을 한 번 넣으려면 `init`으로 명세까지 만들고 SPEC.md를 확인한 뒤 `--brief` 없이 `auto`를 실행합니다. `auto`는 `init`으로 만든 프로젝트에서만 동작합니다. 독립 QA가 `init`의 stub을 API 기준으로 쓰기 때문입니다.
 
 ## 기존 프로젝트에서 사용하기
 
@@ -231,6 +277,9 @@ flowchart TD
 | Codex 구현 | 선택한 요구사항 구현 및 발생한 회귀 수정 | `code_paths` (도메인이 있으면 해당 도메인의 경로) |
 | 검증 CLI | 실제 검사 실행 및 상태 계산 | 실행 증거 저장 |
 | Claude 검토 | 명세·코드·테스트·diff·검사 증거 검토 | 읽기 전용 |
+| Codex 명세 검수 (`init`) | brief와 대조해 명세 검수 | 읽기 전용 |
+| Claude QA 작성 (`auto`) | 구현을 보지 않고 brief 기준 블랙박스 테스트 작성 | 읽기 전용, 하네스가 `qa/`에 저장 |
+| Claude QA 판정 (`auto`) | 실패한 QA를 구현 결함·QA 오류·질문으로 판정 | 읽기 전용 |
 
 이미 충분한 실패 테스트가 있으면 새 테스트 추가를 강제하지 않습니다. 설계와 검토는 별도 세션에서 실행합니다. 명세나 기존 테스트를 수정해야 하면 `needs_input`으로 중단합니다.
 
@@ -251,6 +300,8 @@ Codex 단독 흐름은 Claude 단계를 생략하며, 이미 통과한 대상은
 | `python -m harness --root PROJECT status` | 현재 입력과 저장된 검사 결과 비교 |
 | `python -m harness --root PROJECT init --brief FILE` | 빈 프로젝트의 명세·테스트 뼈대 생성 |
 | `python -m harness --root PROJECT agent --requirement ID` | 요구사항 하나의 구현·검증·검토 |
+| `python -m harness --root PROJECT auto --brief FILE` | 새 프로젝트를 명세·개발·독립 QA·판정까지 실행 |
+| `python -m harness --root PROJECT auto` | `init`으로 만든 프로젝트를 이어서 끝까지 실행 |
 
 ## 결과 읽기
 
@@ -289,6 +340,7 @@ CLI는 JSON 객체를 출력합니다. 검사 프로그램의 출력은 결과�
 │   ├── tests/
 │   ├── implement-1/
 │   └── review-1/                  # 검토 응답·changes.diff
+├── auto-runs/<session-id>/        # auto 기록·QA 라운드·판정·discarded/
 ├── incidents/                    # 증거 변경 감지 시 보존한 호출 자료
 └── integrity-violation.json       # 증거 변경 감지 시 생성되는 표시
 ```
@@ -319,12 +371,17 @@ AI 호출 자료에는 프롬프트, 응답 스키마, 응답 JSON, 표준 출�
 | `agent_exit`, `agent_timeout`, `verification_error` | 호출 로그·검증 기록과 필요 시 `doctor` 확인 |
 | `interrupted` | 저장된 단계와 현재 변경을 검토한 뒤 새 실행 시작 |
 | `no_progress`, `attempt_limit`, `review_rejected` | 남은 실패 검사 또는 검토 지적 해결 |
+| `inputs_changed` | 실행 중 바뀐 파일(`changed_files`)을 확인한 뒤 다시 실행 |
+| `spec_rejected` | 명세 검수 지적(`findings`)을 보고 brief 보완 |
+| `qa_question` | 판정의 질문에 맞게 `BRIEF.md`를 보완하고 `auto` 재실행 |
+| `qa_rejected` | 폐기된 QA 테스트(`discarded/`)와 판정의 인용 문장 검토 |
+| `qa_rollback_limit`, `final_verification` | 남은 QA 실패, 판정과 검증 기록 확인 |
 
 잘못된 구조화 응답은 원래 작업을 반복하지 않는 읽기 전용 형식 보정을 한 번 시도합니다. 인증 오류·실행 실패·시간 초과는 같은 방식으로 자동 재호출하지 않습니다.
 
 SIGINT·처리 가능한 SIGTERM 또는 시간 초과 시 자식 프로세스 트리 정리를 시도합니다. `agent`, `init`, 검사 실행은 처리 가능한 중단을 기록합니다. SIGKILL이나 Windows의 강제 프로세스 종료처럼 처리할 수 없는 종료에서는 기록을 보장할 수 없습니다.
 
-중단 시 소스를 자동으로 되돌리지 않습니다. 세션 재개 기능은 없으며 다시 실행하면 현재 파일을 새로 검증합니다. 증거 변경이 감지됐다면 영향받은 기록을 검토·복구 또는 격리한 뒤 무결성 표시를 제거하고 재검증해야 합니다.
+중단 시 소스를 자동으로 되돌리지 않습니다. 세션 재개 기능은 없으며 다시 실행하면 현재 파일을 새로 검증합니다. `auto`는 이 성질을 이용해, 다시 실행하면 완료된 요구사항을 건너뛰고 이어갑니다. 증거 변경이 감지됐다면 영향받은 기록을 검토·복구 또는 격리한 뒤 무결성 표시를 제거하고 재검증해야 합니다.
 
 ## Claude Code 스킬
 
@@ -359,13 +416,13 @@ python -B -m harness run
 python -B -m harness status
 ```
 
-테스트 모음은 CLI, AI 실행기, 역할 분리, 초기화, 변경 감지·증거 보호를 다룹니다. 하네스 자체의 요구사항과 검사 연결은 [harness.json](harness.json), 상세 설계는 [SPEC.md](SPEC.md)를 참고하세요.
+테스트 모음은 CLI, AI 실행기, 역할 분리, 초기화·명세 검수, 도메인, 자동 실행·독립 QA·판정, 변경 감지·증거 보호를 다룹니다. 하네스 자체의 요구사항과 검사 연결은 [harness.json](harness.json), 상세 설계는 [SPEC.md](SPEC.md)를 참고하세요.
 
 ## 현재 범위
 
 자연어 초기화는 Python 3.11 이상·표준 라이브러리·unittest 프로젝트를 대상으로 합니다. 기존 프로젝트의 검증은 등록된 명령을 실행하며 필요한 도구와 의존성은 사용자가 준비합니다.
 
-한 번의 AI 개발 실행은 요구사항 하나를 처리합니다. 같은 프로젝트의 동시 실행 조율·병렬 개발·세션 재개는 지원하지 않습니다. 명세 근거의 구조화된 표시와 별도 독립 QA 단계도 향후 검토 대상입니다.
+`agent` 한 번은 요구사항 하나를 처리하고, `auto`가 요구사항 전체와 독립 QA를 차례로 실행합니다. 같은 프로젝트의 동시 실행 조율과 병렬 개발은 지원하지 않습니다. 독립 QA의 격리는 QA에게 주는 입력 파일을 제한하는 방식이며 OS 수준 격리는 아닙니다. wiki 같은 문서화 단계는 아직 없습니다.
 
 테스트 통과와 Claude 승인은 검증 근거입니다. 생성된 명세의 업무적 가정과 테스트가 실제 사용자 의도를 충분히 반영하는지는 사람이 함께 확인해야 합니다.
 

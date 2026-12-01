@@ -5,6 +5,7 @@ import sys
 
 from .core import HarnessError, fingerprint, load_manifest, project_status, run_checks
 from .agent import run_agent
+from .auto import run_auto
 from .spec import run_init
 from .doctor import run_doctor
 
@@ -31,6 +32,10 @@ def main():
     agent.add_argument("--requirement", help="target requirement; defaults to the first failing requirement")
     agent.add_argument("--max-attempts", type=int, default=3, help="maximum implementation attempts")
     agent.add_argument("--timeout-seconds", type=int, default=300, help="timeout for each AI invocation")
+    auto = commands.add_parser("auto", help="develop every requirement, then run independent QA and judgment to completion")
+    auto.add_argument("--brief", type=Path, help="start a new project from this UTF-8 requirements file")
+    auto.add_argument("--max-attempts", type=int, default=3, help="maximum implementation attempts and QA rollbacks")
+    auto.add_argument("--timeout-seconds", type=int, default=300, help="timeout for each AI invocation")
     try:
         args = parser.parse_args()
         root = args.root.resolve()
@@ -38,6 +43,8 @@ def main():
             result = run_doctor(root, args.provider)
         elif args.command == "init":
             result = run_init(root, args.brief, args.timeout_seconds)
+        elif args.command == "auto":
+            result = run_auto(root, args.brief, args.max_attempts, args.timeout_seconds)
         else:
             manifest = load_manifest(root)
             current = fingerprint(root, manifest)

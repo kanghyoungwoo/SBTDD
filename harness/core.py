@@ -77,7 +77,7 @@ def load_manifest(root):
         require(scenario["requirement"] in indexes["requirements"],
                 f"{scenario['id']}: unknown requirement {scenario['requirement']}")
     for check in data["checks"]:
-        require(check["kind"] in {"acceptance", "unit"}, f"{check['id']}: invalid kind")
+        require(check["kind"] in {"acceptance", "unit", "qa"}, f"{check['id']}: invalid kind")
         text_list(check["scenarios"], f"{check['id']}.scenarios")
         text_list(check["command"], f"{check['id']}.command")
         timeout = check.get("timeout_seconds", 30)

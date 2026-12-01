@@ -40,6 +40,12 @@ def scaffold(root, context, directory, timeout, package="value"):
             "question": "", "red_check_ids": ["CHK-001"]}
 
 
+def spec_review(verdict="approved", question=""):
+    return {"verdict": verdict, "summary": "Specification review", "question": question,
+            "findings": ([{"target": "REQ-VALUE", "issue": "Missing boundary", "change": "Add a scenario"}]
+                         if verdict == "changes_requested" else [])}
+
+
 class InitTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -50,9 +56,15 @@ class InitTests(unittest.TestCase):
         self.brief = self.base / "request.txt"
         self.brief.write_text("값 2를 반환하는 함수를 만들어 주세요.", encoding="utf-8")
 
-    def run_with(self, claude=None, codex=None):
+    def run_with(self, claude=None, codex=None, reviewer=None):
+        def build(root, context, *args):
+            if context["phase"] == "spec_review":
+                return (reviewer or (lambda *a: spec_review()))(root, context, *args)
+            if isinstance(codex, Exception):
+                raise codex
+            return (codex or scaffold)(root, context, *args)
         with patch("harness.spec.invoke_claude", side_effect=claude or (lambda *args: specification())) as designer, \
-                patch("harness.spec.invoke_codex", side_effect=codex or scaffold) as builder:
+                patch("harness.spec.invoke_codex", side_effect=build) as builder:
             result = run_init(self.root, self.brief)
         self.assertEqual(json.loads((self.root / result["record"]).read_text(encoding="utf-8")), result)
         return result, designer, builder
@@ -246,6 +258,75 @@ class InitTests(unittest.TestCase):
         spec = (self.root / "SPEC.md").read_text(encoding="utf-8")
         self.assertIn("DOM-VALUE", spec)
         self.assertIn("src/value", spec)
+
+    def test_spec_review_requests_revision_until_approved(self):
+        reviews = iter([spec_review("changes_requested"), spec_review()])
+        drafts = []
+        def reviewer(root, context, *args):
+            self.assertIn("값 2", context["brief"])
+            drafts.append((root / "SPEC.md").read_text(encoding="utf-8"))
+            self.assertTrue((root / "harness.json").exists())
+            return next(reviews)
+        result, claude, codex = self.run_with(reviewer=reviewer)
+        self.assertEqual(result["status"], "ready")
+        contexts = [call.args[1] for call in claude.call_args_list]
+        self.assertEqual(len(contexts), 2)
+        self.assertNotIn("review", contexts[0])
+        self.assertEqual(contexts[1]["review"]["verdict"], "changes_requested")
+        self.assertEqual(contexts[1]["previous_spec"], specification())
+        self.assertEqual(len(drafts), 2)
+        self.assertIn("REQ-VALUE", drafts[0])
+        self.assertEqual(codex.call_args.args[1]["phase"], "scaffold")
+
+    def test_spec_review_rejection_limit_stops_before_scaffold(self):
+        result, claude, codex = self.run_with(reviewer=lambda *args: spec_review("changes_requested"))
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["reason"], "spec_rejected")
+        self.assertTrue(result["findings"])
+        self.assertEqual(claude.call_count, 3)
+        self.assertNotIn("scaffold", [call.args[1]["phase"] for call in codex.call_args_list])
+        self.assertFalse((self.root / "harness.json").exists())
+
+    def test_spec_review_question_stops_before_scaffold(self):
+        result, _, codex = self.run_with(reviewer=lambda *args: spec_review("needs_input", "Which value is required?"))
+        self.assertEqual(result["status"], "needs_input")
+        self.assertEqual(result["reason"], "agent_question")
+        self.assertEqual(result["question"], "Which value is required?")
+        self.assertEqual(codex.call_count, 1)
+
+    def test_spec_reviewer_cannot_modify_draft(self):
+        def reviewer(root, *args):
+            (root / "SPEC.md").write_text("Weakened requirement", encoding="utf-8")
+            return spec_review()
+        result, _, _ = self.run_with(reviewer=reviewer)
+        self.assertEqual(result["status"], "needs_input")
+        self.assertEqual(result["reason"], "scope_changed")
+        self.assertFalse((self.root / "harness.json").exists())
+
+    def test_codex_spec_review_is_read_only(self):
+        from harness.agent import invoke_codex
+        directory = self.root / "logs"
+        directory.mkdir()
+        process = Mock(returncode=0)
+        process.communicate.return_value = (json.dumps(spec_review()), "")
+        with patch("harness.agent.shutil.which", return_value="codex.exe"), \
+                patch("harness.agent.subprocess.Popen", return_value=process) as launch:
+            result = invoke_codex(self.root, {"phase": "spec_review", "brief": "Return 2",
+                                              "spec": specification()}, directory, 30)
+        self.assertEqual(result["verdict"], "approved")
+        command = launch.call_args.args[0]
+        self.assertEqual(command[command.index("--sandbox") + 1], "read-only")
+        schema = json.loads((directory / "schema.json").read_text(encoding="utf-8"))
+        self.assertIn("verdict", schema["properties"])
+        self.assertIn("Review a draft specification", process.communicate.call_args.kwargs["input"])
+
+    def test_spec_review_schema_rejects_inconsistent_verdicts(self):
+        from harness.spec import validate_spec_review
+        for value in (dict(spec_review(), findings=spec_review("changes_requested")["findings"]),
+                      dict(spec_review("changes_requested"), findings=[]),
+                      spec_review("needs_input", ""), dict(spec_review(), extra=True)):
+            with self.subTest(value=value), self.assertRaises(AgentError):
+                validate_spec_review(value)
 
     def test_stub_red_must_come_from_scenario_domain(self):
         result, _, _ = self.run_with(codex=lambda *args: scaffold(*args, package="other"))

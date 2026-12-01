@@ -1,0 +1,305 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from harness.agent import AgentError
+from harness.auto import run_auto, validate_judgment, validate_qa
+from harness.core import load_manifest
+from tests import test_cli, test_roles
+from tests.test_init import spec_review
+
+
+BRIEF = "value()는 2를 반환한다.\ndouble(x)는 x의 두 배를 반환하며 음수도 두 배로 반환한다.\n"
+VALUE_QUOTE = "value()는 2를 반환한다."
+NEGATIVE_QUOTE = "음수도 두 배로 반환한다"
+APP = Path("src", "value", "app.py")
+STUB = "def value():\n    raise NotImplementedError\n\n\ndef double(x):\n    raise NotImplementedError\n"
+BUGGY = "def value():\n    return 2\n\n\ndef double(x):\n    return abs(x) * 2\n"
+FIXED = "def value():\n    return 2\n\n\ndef double(x):\n    return x * 2\n"
+
+
+def specification():
+    return {
+        "outcome": "continue", "summary": "Value and double", "question": "", "title": "Value project",
+        "design": "src.value.app exposes value() returning 2 and double(x) returning x * 2.",
+        "domains": [{"id": "DOM-VALUE", "description": "Values", "code_paths": ["src/value"]}],
+        "requirements": [
+            {"id": "REQ-VALUE", "domain": "DOM-VALUE", "description": "value()는 2를 반환한다"},
+            {"id": "REQ-DOUBLE", "domain": "DOM-VALUE", "description": "double(x)는 x의 두 배를 반환한다"}],
+        "scenarios": [
+            {"id": "SCN-VALUE", "requirement": "REQ-VALUE",
+             "given": "앱이 있다", "when": "value()를 호출한다", "then": "2를 반환한다"},
+            {"id": "SCN-DOUBLE", "requirement": "REQ-DOUBLE",
+             "given": "x가 2다", "when": "double(2)를 호출한다", "then": "4를 반환한다"}],
+    }
+
+
+def module(assertion):
+    return ("import unittest\nfrom src.value.app import double, value\n"
+            "class Tests(unittest.TestCase):\n"
+            f"    def test_behavior(self):\n        {assertion}\n")
+
+
+GOOD = {"REQ-VALUE": module("self.assertEqual(value(), 2)"),
+        "REQ-DOUBLE": module("self.assertEqual(double(-3), -6)")}
+WRONG_VALUE = module("self.assertEqual(value(), 3)")
+
+
+def verdict(check, kind, quote=""):
+    return {"check": check, "verdict": kind, "brief_quote": quote, "reason": "Compared the test with the brief"}
+
+
+class FakeAI:
+    """Routes every Claude and Codex phase; QA and judge calls must only see the independent workspace."""
+
+    def __init__(self, test, qa=None, judge=None, implementation=BUGGY):
+        self.test = test
+        self.qa = qa or (lambda slot: GOOD[slot["requirement"]])
+        self.judge = judge or (lambda failure: verdict(failure["check"], "implementation_defect", NEGATIVE_QUOTE))
+        self.implementation = implementation
+        self.calls = []
+
+    def phases(self, provider):
+        return [phase for name, phase, _ in self.calls if name == provider]
+
+    def contexts(self, phase):
+        return [context for _, name, context in self.calls if name == phase]
+
+    def claude(self, root, context, directory, timeout):
+        phase = context["phase"]
+        self.calls.append(("claude", phase, context))
+        if phase == "spec":
+            return specification()
+        if phase == "design":
+            return test_roles.design()
+        if phase == "review":
+            return test_roles.review()
+        self.test.assertEqual((root / "BRIEF.md").read_text(encoding="utf-8"), BRIEF)
+        self.test.assertEqual((root / APP).read_text(encoding="utf-8"), STUB)
+        self.test.assertFalse((root / "tests").exists())
+        if phase == "qa":
+            return {"outcome": "continue", "summary": "QA modules", "question": "",
+                    "tests": [{"requirement": slot["requirement"], "content": self.qa(slot)}
+                              for slot in context["slots"]]}
+        for failure in context["failures"]:
+            self.test.assertTrue((root / failure["test"]).exists())
+        verdicts = [self.judge(failure) for failure in context["failures"]]
+        question = "Which behavior is intended?" if any(v["verdict"] == "needs_input" for v in verdicts) else ""
+        return {"summary": "Judged QA failures", "question": question, "verdicts": verdicts}
+
+    def codex(self, root, context, directory, timeout):
+        phase = context["phase"]
+        self.calls.append(("codex", phase, context))
+        if phase == "spec_review":
+            return spec_review()
+        if phase == "scaffold":
+            (root / APP).write_text(STUB, encoding="utf-8")
+            for index, assertion in enumerate(("self.assertEqual(value(), 2)", "self.assertEqual(double(2), 4)"), 1):
+                (root / "tests" / f"test_scenario_{index:03}.py").write_text(module(assertion), encoding="utf-8")
+            return {"outcome": "continue", "summary": "Stubs and tests", "question": "",
+                    "red_check_ids": ["CHK-001", "CHK-002"]}
+        if phase == "implement":
+            qa_failure = any(f["id"].startswith("CHK-QA-") for f in context["failures"])
+            (root / APP).write_text(FIXED if qa_failure else self.implementation, encoding="utf-8")
+        return {"outcome": "continue", "summary": "Done", "question": "",
+                "red_check_ids": [f["id"] for f in context["failures"]]}
+
+
+class AutoTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name)
+        self.root = base / "project"
+        self.brief = base / "request.md"
+        self.brief.write_text(BRIEF, encoding="utf-8")
+
+    def run_auto(self, fake, **kwargs):
+        with patch("harness.spec.invoke_claude", side_effect=fake.claude), \
+                patch("harness.claude.invoke_claude", side_effect=fake.claude), \
+                patch("harness.auto.invoke_claude", side_effect=fake.claude), \
+                patch("harness.spec.invoke_codex", side_effect=fake.codex), \
+                patch("harness.agent.invoke_codex", side_effect=fake.codex):
+            result = run_auto(self.root, **kwargs)
+        self.assertEqual(json.loads((self.root / result["record"]).read_text(encoding="utf-8")), result)
+        return result
+
+    def qa_checks(self):
+        return {c["id"]: c for c in load_manifest(self.root)["checks"] if c["kind"] == "qa"}
+
+    def verdicts(self, result):
+        return [(v["check"], v["verdict"]) for round in result["qa_rounds"] for v in round["verdicts"]]
+
+    def test_brief_to_verified_project_with_judged_rollback(self):
+        fake = FakeAI(self)
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual(result["reason"], "qa_verified")
+        self.assertEqual(result["project_status"], "passed")
+        self.assertEqual((self.root / APP).read_text(encoding="utf-8"), FIXED)
+        self.assertEqual(fake.phases("codex").count("spec_review"), 1)
+        self.assertEqual([(r["id"], r["status"]) for r in result["requirements"]],
+                         [("REQ-VALUE", "passed"), ("REQ-DOUBLE", "passed"), ("REQ-DOUBLE", "passed")])
+        self.assertEqual(self.verdicts(result), [("CHK-QA-002", "implementation_defect")])
+        self.assertEqual(result["qa_rollbacks"], 1)
+        judge = fake.contexts("qa_judge")[0]
+        self.assertIn("6 != -6", judge["failures"][0]["stderr"])
+        self.assertIn("CHK-QA-002", [f["id"] for f in fake.contexts("implement")[-1]["failures"]])
+        checks = self.qa_checks()
+        self.assertEqual(sorted(checks), ["CHK-QA-001", "CHK-QA-002"])
+        self.assertEqual(checks["CHK-QA-002"]["scenarios"], ["SCN-DOUBLE"])
+        self.assertIn("qa", load_manifest(self.root)["inputs"])
+
+    def test_qa_error_is_discarded_with_evidence_and_rewritten(self):
+        fake = FakeAI(self, implementation=FIXED,
+                      qa=lambda slot: WRONG_VALUE if slot["requirement"] == "REQ-VALUE" and "previous" not in slot
+                      else GOOD[slot["requirement"]],
+                      judge=lambda failure: verdict(failure["check"], "qa_error", VALUE_QUOTE))
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual(result["qa_rollbacks"], 0)
+        discarded = result["qa_rounds"][0]["discarded"]
+        self.assertEqual([item["check"] for item in discarded], ["CHK-QA-001"])
+        self.assertEqual(discarded[0]["verdict"]["brief_quote"], VALUE_QUOTE)
+        self.assertIn("value(), 3", (self.root / discarded[0]["file"]).read_text(encoding="utf-8"))
+        self.assertIn("value(), 2", (self.root / "qa" / "test_qa_001.py").read_text(encoding="utf-8"))
+        rewrite = fake.contexts("qa")[1]["slots"]
+        self.assertEqual([slot["requirement"] for slot in rewrite], ["REQ-VALUE"])
+        self.assertEqual(rewrite[0]["judgment"]["verdict"], "qa_error")
+        self.assertIn("value(), 3", rewrite[0]["previous"])
+        self.assertEqual(sorted(self.qa_checks()), ["CHK-QA-001", "CHK-QA-002"])
+
+    def test_same_qa_test_judged_wrong_twice_stops(self):
+        fake = FakeAI(self, implementation=FIXED,
+                      qa=lambda slot: WRONG_VALUE if slot["requirement"] == "REQ-VALUE" else GOOD[slot["requirement"]],
+                      judge=lambda failure: verdict(failure["check"], "qa_error", VALUE_QUOTE))
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(result["status"], "needs_input")
+        self.assertEqual(result["reason"], "qa_rejected")
+        self.assertEqual(result["check"], "CHK-QA-001")
+        self.assertEqual(self.verdicts(result), [("CHK-QA-001", "qa_error")] * 2)
+        self.assertNotIn("CHK-QA-001", self.qa_checks())
+        self.assertFalse((self.root / "qa" / "test_qa_001.py").exists())
+
+    def test_judge_question_stops_and_rerun_resumes_from_judgment(self):
+        fake = FakeAI(self, judge=lambda failure: verdict(failure["check"], "needs_input"))
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(result["status"], "needs_input")
+        self.assertEqual(result["reason"], "qa_question")
+        self.assertEqual(result["question"], "Which behavior is intended?")
+        self.assertNotIn("CHK-QA-002", self.qa_checks())
+        self.assertTrue((self.root / "qa" / "test_qa_002.py").exists())
+        self.assertEqual((self.root / APP).read_text(encoding="utf-8"), BUGGY)
+
+        resumed = FakeAI(self)
+        result = self.run_auto(resumed)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual([r["status"] for r in result["requirements"][:2]], ["already_completed"] * 2)
+        self.assertEqual(resumed.phases("claude")[0], "qa_judge")
+        self.assertNotIn("qa", resumed.phases("claude"))
+        self.assertEqual((self.root / APP).read_text(encoding="utf-8"), FIXED)
+
+    def test_judgment_must_quote_the_brief(self):
+        fake = FakeAI(self, judge=lambda failure: verdict(failure["check"], "implementation_defect", "음수는 거부한다"))
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["reason"], "invalid_response")
+        self.assertIn("CHK-QA-002", result["message"])
+        self.assertEqual(result["qa_rollbacks"], 0)
+        self.assertEqual((self.root / APP).read_text(encoding="utf-8"), BUGGY)
+
+    def test_qa_rollback_limit(self):
+        def qa(slot):
+            if slot["requirement"] == "REQ-VALUE":
+                return module("self.assertEqual(value(), 22)") if "previous" in slot else WRONG_VALUE
+            return GOOD[slot["requirement"]]
+
+        def judge(failure):
+            if failure["check"] == "CHK-QA-001" and "!= 3" in failure["stderr"]:
+                return verdict(failure["check"], "qa_error", VALUE_QUOTE)
+            quote = VALUE_QUOTE if failure["check"] == "CHK-QA-001" else NEGATIVE_QUOTE
+            return verdict(failure["check"], "implementation_defect", quote)
+
+        result = self.run_auto(FakeAI(self, qa=qa, judge=judge), brief_path=self.brief, max_attempts=1)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["reason"], "qa_rollback_limit")
+        self.assertEqual(result["qa_rollbacks"], 1)
+        self.assertEqual(self.verdicts(result), [("CHK-QA-001", "qa_error"), ("CHK-QA-002", "implementation_defect"),
+                                                 ("CHK-QA-001", "implementation_defect")])
+
+    def test_qa_tests_cannot_change_project_files(self):
+        tamper = module("open('src/value/extra.py', 'w').close(); self.assertEqual(value(), 2)")
+        fake = FakeAI(self, qa=lambda slot: tamper if slot["requirement"] == "REQ-VALUE" else GOOD[slot["requirement"]])
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(result["status"], "needs_input")
+        self.assertEqual(result["reason"], "inputs_changed")
+        self.assertIn("src/value/extra.py", result["changed_files"])
+        self.assertNotIn("qa_judge", fake.phases("claude"))
+
+    def test_init_stop_is_reported(self):
+        def designer(root, context, *args):
+            return dict(specification(), outcome="needs_input", question="Which value?")
+        fake = FakeAI(self)
+        fake.claude = designer
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(result["status"], "needs_input")
+        self.assertEqual(result["question"], "Which value?")
+        self.assertFalse((self.root / "harness.json").exists())
+
+
+class AutoContractTests(unittest.TestCase):
+    cli = test_cli.HarnessTests.cli
+
+    def test_brief_is_required_only_for_a_new_project(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.assertIn("--brief", self.cli("auto", expected=2)["error"])
+        (self.root / "harness.json").write_text("{}", encoding="utf-8")
+        self.assertIn("--brief", self.cli("auto", "--brief", "request.md", expected=2)["error"])
+
+    def test_validators_reject_inconsistent_responses(self):
+        judgment = {"summary": "Judged", "question": "", "verdicts": [verdict("CHK-QA-001", "qa_error", VALUE_QUOTE)]}
+        for value in (dict(judgment, verdicts=[]), dict(judgment, verdicts=[verdict("CHK-QA-001", "qa_error")]),
+                      dict(judgment, verdicts=[verdict("CHK-QA-001", "needs_input")]),
+                      dict(judgment, question="Why?"), dict(judgment, verdicts=[verdict("CHK-QA-001", "maybe", "x")])):
+            with self.subTest(value=value), self.assertRaises(AgentError):
+                validate_judgment(value)
+        qa = {"outcome": "continue", "summary": "QA", "question": "",
+              "tests": [{"requirement": "REQ-VALUE", "content": GOOD["REQ-VALUE"]}]}
+        for value in (dict(qa, tests=[]), dict(qa, outcome="needs_input"),
+                      dict(qa, tests=[{"requirement": "REQ-VALUE", "content": ""}])):
+            with self.subTest(value=value), self.assertRaises(AgentError):
+                validate_qa(value)
+
+    def test_claude_qa_phases_are_read_only_with_their_schemas(self):
+        from harness.claude import invoke_claude
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        responses = {"qa": ({"outcome": "continue", "summary": "QA", "question": "",
+                             "tests": [{"requirement": "REQ-VALUE", "content": GOOD["REQ-VALUE"]}]}, "tests",
+                            "independent QA author"),
+                     "qa_judge": ({"summary": "Judged", "question": "",
+                                   "verdicts": [verdict("CHK-QA-001", "qa_error", VALUE_QUOTE)]}, "verdicts",
+                                  "read-only judge")}
+        for phase, (response, key, marker) in responses.items():
+            with self.subTest(phase=phase):
+                directory = root / phase
+                directory.mkdir()
+                process = Mock(returncode=0)
+                process.communicate.return_value = (json.dumps({"type": "result", "subtype": "success",
+                                                              "is_error": False, "structured_output": response}), "")
+                with patch("harness.claude.shutil.which", return_value="claude.exe"), \
+                        patch("harness.agent.subprocess.Popen", return_value=process) as launch:
+                    self.assertEqual(invoke_claude(root, {"phase": phase}, directory, 30), response)
+                command = launch.call_args.args[0]
+                self.assertIn(key, json.loads(command[command.index("--json-schema") + 1])["properties"])
+                self.assertEqual(command[command.index("--tools") + 1], "Read,Glob,Grep")
+                self.assertIn(marker, process.communicate.call_args.kwargs["input"])
+
+
+if __name__ == "__main__":
+    unittest.main()
