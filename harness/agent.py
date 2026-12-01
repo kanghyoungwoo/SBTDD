@@ -37,7 +37,8 @@ are sufficient, reuse them unchanged. Otherwise add new test files inside test_p
 Never rewrite or delete existing tests, change their expected results, or edit implementation
 in this phase. A launch error, timeout, missing dependency, or unrelated syntax error is not
 a useful Red: return needs_input with a specific question when setup or intent is unclear.
-In phase 'implement', change only code_paths. Preserve all tests. Implement the smallest fix,
+In phase 'implement', change only the context's code_paths, which are limited to the
+requirement's domain when the contract defines domains. Preserve all tests. Implement the smallest fix,
 then refactor only if needed and keep behavior covered. Fix any regressions your change causes.
 Use the supplied Claude design and review findings when present, within the existing contract.
 The harness will run the checks independently; your 'continue' response is not a pass verdict.
@@ -53,14 +54,16 @@ applicable AGENTS.md. Do not spawn agents, commit, publish, install dependencies
 Create files only in src/ and tests/. Do not edit BRIEF.md, SPEC.md, harness.json or evidence.
 Use Python standard-library modules and unittest only. No dependencies, network or external state.
 Read SPEC.md and BRIEF.md, then create the minimal public API needed by the agreed design.
+Place each domain's code only inside that domain's code_paths in the contract (for example
+src/inventory/api.py imported as src.inventory.api). Domains use only each other's public APIs.
 Use importable API stubs that raise NotImplementedError in src/ for unimplemented behavior.
 Do not implement business behavior yet. Constructors may initialize required simple state.
 For EACH scenario, create its exact test_files path with concrete unittest business assertions
-covering the scenario's Given/When/Then, importing the API via src (for example src.app).
+covering the scenario's Given/When/Then, importing the API via src (for example src.inventory.api).
 Tests must assert expected behavior, not expect NotImplementedError, missing imports or TODOs.
 Do not use self.fail placeholders, skips, expectedFailure, subTest, mocks of the implementation,
 or artificial failures. Each test must reach the source stub and fail with NotImplementedError
-raised from src/. Do not use absolute paths or depend on this temporary project location.
+raised from the code_paths of its scenario's domain. Do not use absolute paths or depend on this temporary project location.
 The harness runs one unittest discovery command per scenario and will independently check Red.
 Return the standard JSON response. For continue, red_check_ids must include ALL check IDs.
 Use needs_input with a precise question if the contract or project environment is insufficient.
@@ -357,7 +360,7 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
     def call_agent(phase, attempt, feedback, regressions):
         context = {"phase": phase, "attempt": attempt, "requirement": target,
                    "scenarios": scenarios, "checks": checks, **manifest["agent"],
-                   "design": design, "review": review, "regressions": regressions,
+                   "code_paths": code_paths, "domain": domain, "design": design, "review": review, "regressions": regressions,
                    "failures": [{**r, "stdout": r["stdout"][-12000:], "stderr": r["stderr"][-12000:]}
                                 for r in feedback["results"] if r["status"] == "failed"
                                 and (r["id"] in check_ids or r["id"] in regressions)]}
@@ -370,7 +373,7 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
         save()
         try:
             raw, changed = guarded_invoke(root, root, invoke_codex, context, call_directory, timeout_seconds,
-                                          manifest["agent"]["test_paths" if phase == "tests" else "code_paths"],
+                                          manifest["agent"]["test_paths"] if phase == "tests" else code_paths,
                                           add_only=phase == "tests")
             response = validate_response(raw)
         except AgentError as error:
@@ -393,7 +396,7 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
         call_directory = directory / ("design" if phase == "design" else f"review-{attempt}")
         call_directory.mkdir()
         context = {"phase": phase, "attempt": attempt, "requirement": target, "contract": manifest,
-                   "design": design, "previous_review": review, "project_status": report["project_status"],
+                   "code_paths": code_paths, "domain": domain, "design": design, "previous_review": review, "project_status": report["project_status"],
                    "verification": {**feedback, "results": [
                        {**r, "stdout": r["stdout"][-12000:], "stderr": r["stderr"][-12000:]}
                        for r in feedback["results"]]},
@@ -427,7 +430,7 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
             raise AgentError("agent_question", response["summary"], status="needs_input", question=response["question"])
         if decision == "changes_requested":
             forbidden = [f["path"] for f in response["findings"] if not any(
-                Path(f["path"]).is_relative_to(Path(p)) for p in manifest["agent"]["code_paths"])]
+                Path(f["path"]).is_relative_to(Path(p)) for p in code_paths)]
             if forbidden:
                 raise AgentError("review_scope", "Review requests changes outside code_paths.", status="needs_input",
                                  question="How should the contract or protected files change?", changed_files=forbidden)
@@ -451,7 +454,10 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
         if target_passed and not use_claude:
             return finish("passed", "already_passed")
         target = next(r for r in manifest["requirements"] if r["id"] == requirement)
-        scenarios = [s for s in manifest["scenarios"] if s["requirement"] == requirement]
+        domain = next((d for d in manifest.get("domains", []) if d["id"] == target.get("domain")), None)
+        code_paths = domain["code_paths"] if domain else manifest["agent"]["code_paths"]
+        report["domain"] = target.get("domain")
+        scenarios =[s for s in manifest["scenarios"] if s["requirement"] == requirement]
         scenario_ids = {s["id"] for s in scenarios}
         checks = [c for c in manifest["checks"] if scenario_ids.intersection(c["scenarios"])]
         check_ids = {c["id"] for c in checks}

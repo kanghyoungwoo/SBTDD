@@ -50,22 +50,25 @@ def read_json(path):
 
 def load_manifest(root):
     data = read_json(root / "harness.json")
-    fields(data, {"version", "inputs", "requirements", "scenarios", "checks"}, {"agent"}, "harness.json")
+    fields(data, {"version", "inputs", "requirements", "scenarios", "checks"}, {"agent", "domains"}, "harness.json")
     require(type(data["version"]) is int and data["version"] == 1, "version must be 1")
     text_list(data["inputs"], "inputs")
     definitions = {
-        "requirements": ({"id", "description"}, set()),
+        "domains": ({"id", "description", "code_paths"}, set()),
+        "requirements": ({"id", "description"}, {"domain"}),
         "scenarios": ({"id", "requirement", "given", "when", "then"}, set()),
         "checks": ({"id", "kind", "scenarios", "command"}, {"timeout_seconds"}),
     }
     indexes = {}
     all_ids = set()
     for name, (required, optional) in definitions.items():
+        if name not in data:  # only domains is optional
+            continue
         require(isinstance(data[name], list) and bool(data[name]), f"{name} must be a nonempty array")
         indexes[name] = {}
         for item in data[name]:
             fields(item, required, optional, name)
-            for key in required - {"scenarios", "command"}:
+            for key in required - {"scenarios", "command", "code_paths"}:
                 require(is_text(item[key]), f"{name}.{key} must be a nonempty string")
             require(item["id"] not in all_ids, f"duplicate ID: {item['id']}")
             all_ids.add(item["id"])
@@ -87,32 +90,54 @@ def load_manifest(root):
     for scenario in data["scenarios"]:
         require(any(c["kind"] == "acceptance" and scenario["id"] in c["scenarios"] for c in data["checks"]),
                 f"{scenario['id']}: no acceptance check")
+    for requirement in data["requirements"]:
+        require("domains" not in data or "domain" in requirement, f"{requirement['id']}: missing domain")
+        if "domain" in requirement:
+            require(is_text(requirement["domain"]) and requirement["domain"] in indexes.get("domains", {}),
+                    f"{requirement['id']}: unknown domain {requirement['domain']}")
+    for domain in data.get("domains", []):
+        require(any(r.get("domain") == domain["id"] for r in data["requirements"]),
+                f"{domain['id']}: no requirements")
+    inputs = [root / value for value in data["inputs"]]
+
+    def scope_paths(values, label):
+        text_list(values, label)
+        paths = []
+        for value in values:
+            relative = Path(value)
+            require(not relative.is_absolute() and not relative.drive and ".." not in relative.parts,
+                    f"{label}: expected a project-relative path: {value}")
+            require(not EXCLUDED.intersection(relative.parts), f"{label}: excluded path: {value}")
+            path = root / relative
+            require(path.exists() and not path.is_symlink() and path.resolve().is_relative_to(root),
+                    f"{label}: invalid path: {value}")
+            require(any(path == entry or entry.is_dir() and path.is_relative_to(entry) for entry in inputs),
+                    f"{label}: path must be tracked by inputs: {value}")
+            require(not (root / "harness.json").is_relative_to(path),
+                    f"{label}: harness.json must remain protected")
+            paths.append(path)
+        return paths
+
+    scopes = {}
     if "agent" in data:
         settings = data["agent"]
         fields(settings, {"code_paths", "test_paths"}, {"workflow"}, "agent")
         require(settings.get("workflow", "codex") in ("codex", "claude-codex"),
                 "agent.workflow must be codex or claude-codex")
-        inputs = [root / value for value in data["inputs"]]
-        scopes = {}
         for name in ("code_paths", "test_paths"):
-            text_list(settings[name], f"agent.{name}")
-            scopes[name] = []
-            for value in settings[name]:
-                relative = Path(value)
-                require(not relative.is_absolute() and not relative.drive and ".." not in relative.parts,
-                        f"agent.{name}: expected a project-relative path: {value}")
-                require(not EXCLUDED.intersection(relative.parts), f"agent.{name}: excluded path: {value}")
-                path = root / relative
-                require(path.exists() and not path.is_symlink() and path.resolve().is_relative_to(root),
-                        f"agent.{name}: invalid path: {value}")
-                require(any(path == entry or entry.is_dir() and path.is_relative_to(entry) for entry in inputs),
-                        f"agent.{name}: path must be tracked by inputs: {value}")
-                require(not (root / "harness.json").is_relative_to(path),
-                        f"agent.{name}: harness.json must remain protected")
-                scopes[name].append(path)
+            scopes[name] = scope_paths(settings[name], f"agent.{name}")
         require(not any(code.is_relative_to(test) or test.is_relative_to(code)
                         for code in scopes["code_paths"] for test in scopes["test_paths"]),
                 "agent.code_paths and agent.test_paths must not overlap")
+    owned = []
+    for domain in data.get("domains", []):
+        label = f"{domain['id']}.code_paths"
+        for path in scope_paths(domain["code_paths"], label):
+            require("code_paths" not in scopes or any(path.is_relative_to(code) for code in scopes["code_paths"]),
+                    f"{label}: path must be inside agent.code_paths: {path.relative_to(root).as_posix()}")
+            require(not any(path.is_relative_to(other) or other.is_relative_to(path) for other in owned),
+                    f"{label}: paths must not overlap another domain: {path.relative_to(root).as_posix()}")
+            owned.append(path)
     return data
 
 

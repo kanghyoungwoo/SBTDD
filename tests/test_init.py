@@ -18,17 +18,22 @@ REPO = Path(__file__).resolve().parents[1]
 def specification(outcome="continue", question=""):
     return {
         "outcome": outcome, "summary": "A value function", "question": question,
-        "title": "Value project", "design": "Expose src.app.value() returning the integer 2. No arguments or dependencies.",
-        "requirements": [{"id": "REQ-VALUE", "description": "Return the value 2"}],
+        "title": "Value project", "design": "Expose src.value.app.value() returning the integer 2. No arguments or dependencies.",
+        "domains": [{"id": "DOM-VALUE", "description": "Value lookup", "code_paths": ["src/value"]}],
+        "requirements": [{"id": "REQ-VALUE", "domain": "DOM-VALUE", "description": "Return the value 2"}],
         "scenarios": [{"id": "SCN-VALUE", "requirement": "REQ-VALUE",
                        "given": "The application is available", "when": "value() is called", "then": "It returns 2"}],
     }
 
 
-def scaffold(root, context, directory, timeout):
-    (root / "src" / "app.py").write_text("def value():\n    raise NotImplementedError\n", encoding="utf-8")
+APP = Path("src", "value", "app.py")
+
+
+def scaffold(root, context, directory, timeout, package="value"):
+    (root / "src" / package).mkdir(exist_ok=True)
+    (root / "src" / package / "app.py").write_text("def value():\n    raise NotImplementedError\n", encoding="utf-8")
     (root / "tests" / "test_scenario_001.py").write_text(
-        "import unittest\nfrom src.app import value\n"
+        f"import unittest\nfrom src.{package}.app import value\n"
         "class ValueTests(unittest.TestCase):\n"
         "    def test_value(self):\n        self.assertEqual(value(), 2)\n", encoding="utf-8")
     return {"outcome": "continue", "summary": "Created API stub and business assertion",
@@ -75,7 +80,7 @@ class InitTests(unittest.TestCase):
         self.run_with()
         def implement(root, context, *args):
             if context["phase"] == "implement":
-                (root / "src" / "app.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+                (root / APP).write_text("def value():\n    return 2\n", encoding="utf-8")
             return {"outcome": "continue", "summary": "Implement the value contract",
                     "question": "", "red_check_ids": ["CHK-001"]}
         with patch("harness.agent.invoke_codex", side_effect=implement), \
@@ -127,9 +132,9 @@ class InitTests(unittest.TestCase):
                     if kind == "no_tests":
                         (root / "tests" / "test_scenario_001.py").write_text("# No tests\n", encoding="utf-8")
                     elif kind == "implemented":
-                        (root / "src" / "app.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+                        (root / APP).write_text("def value():\n    return 2\n", encoding="utf-8")
                     elif kind == "import_error":
-                        (root / "src" / "app.py").write_text("import missing_dependency_for_harness_test\n", encoding="utf-8")
+                        (root / APP).write_text("import missing_dependency_for_harness_test\n", encoding="utf-8")
                     elif kind == "test_only_error":
                         (root / "tests" / "test_scenario_001.py").write_text(
                             "import unittest\nclass EmptyTests(unittest.TestCase):\n"
@@ -217,11 +222,42 @@ class InitTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(AgentError):
                 validate_spec(value)
 
+    def test_spec_schema_rejects_invalid_domains(self):
+        def changed(update):
+            value = specification()
+            update(value)
+            return value
+        for value in (changed(lambda v: v.update(domains=[])),
+                      changed(lambda v: v["domains"][0].update(id="VALUE")),
+                      changed(lambda v: v["requirements"][0].pop("domain")),
+                      *(changed(lambda v, p=path: v["domains"][0].update(code_paths=[p]))
+                        for path in ("src", "tests/value", "src/../value", "../value", "src\\value", "src/value/")),
+                      changed(lambda v: v["domains"][0].update(code_paths=[]))):
+            with self.subTest(value=value), self.assertRaises(AgentError):
+                validate_spec(value)
+
+    def test_domains_are_published_with_contract_and_spec(self):
+        result, _, codex = self.run_with()
+        self.assertEqual(result["status"], "ready")
+        manifest = load_manifest(self.root)
+        self.assertEqual(manifest["domains"], specification()["domains"])
+        self.assertEqual(manifest["requirements"][0]["domain"], "DOM-VALUE")
+        self.assertEqual(codex.call_args.args[1]["contract"]["domains"][0]["code_paths"], ["src/value"])
+        spec = (self.root / "SPEC.md").read_text(encoding="utf-8")
+        self.assertIn("DOM-VALUE", spec)
+        self.assertIn("src/value", spec)
+
+    def test_stub_red_must_come_from_scenario_domain(self):
+        result, _, _ = self.run_with(codex=lambda *args: scaffold(*args, package="other"))
+        self.assertEqual(result["status"], "needs_input")
+        self.assertEqual(result["reason"], "scaffold_not_red")
+        self.assertFalse((self.root / "harness.json").exists())
+
 
     def test_module_import_failure_is_not_a_source_stub_red(self):
         def broken(root, context, directory, timeout):
             response = scaffold(root, context, directory, timeout)
-            (root / "src" / "app.py").write_text("raise NotImplementedError\n", encoding="utf-8")
+            (root / APP).write_text("raise NotImplementedError\n", encoding="utf-8")
             return response
         result, _, _ = self.run_with(codex=broken)
         self.assertEqual(result["status"], "needs_input")

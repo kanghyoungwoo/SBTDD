@@ -54,7 +54,8 @@ failures are reported separately. The design is a proposal, not authority over t
 Approve when there are no actionable correctness, requirement, regression or test-integrity
 issues. Do not block approval for optional stylistic preferences or speculative enhancements.
 For changes_requested, give concrete findings with project-relative path, issue and change.
-Request only changes within code_paths. If tests, protected files, specification or scope need
+Request only changes within the context's code_paths (the selected requirement's domain when
+the contract defines domains). If tests, protected files, specification or scope need
 to change, return needs_input with a precise question. Never relax tests to obtain a pass.
 If required evidence cannot be read, return needs_input; do not guess or approve incomplete work.
 Return schema-valid JSON. Approved reviews must have no findings. Keep question empty unless

@@ -13,6 +13,9 @@ Python 3.11 이상과 표준 라이브러리로 구현한다. 프로젝트별 �
 
 ## 계층별 계약
 
+- DDD(선택): `domains`에 고유 ID, 설명, 겹치지 않는 `code_paths`를 기록한다. `domains`가 있으면
+  모든 요구사항은 `domain`으로 도메인 하나에 속하고, 모든 도메인은 요구사항을 하나 이상 가진다.
+  도메인 경로는 프로젝트 내부의 추적 입력이며 `agent`가 있으면 `agent.code_paths` 안에 있다.
 - SDD: `requirements`에 고유 ID와 요구사항 설명을 기록한다.
 - BDD: `scenarios`에 고유 ID, 연결된 요구사항 ID 하나, Given/When/Then을 기록한다.
 - 테스트: `checks`에 고유 ID, `acceptance` 또는 `unit` 종류, 시나리오 ID 목록,
@@ -97,8 +100,10 @@ FILE은 현재 작업 디렉터리 기준 UTF-8 자연어 요구 파일이다. P
 덮어쓰거나 마이그레이션하지 않는다. 대상 폴더 안의 요구 파일은 생성물의 예약 이름과
 충돌할 수 없다. Python >=3.11, 표준 라이브러리, unittest를 사용한다.
 
-Claude의 spec 단계는 outcome/summary/question/title/design/requirements/scenarios를
-반환한다. 명세·설계의 이름과 API 구조는 제안할 수 있지만 업무 규칙이 빠져 있으면
+Claude의 spec 단계는 outcome/summary/question/title/design/domains/requirements/scenarios를
+반환한다. 도메인은 DOM- ID와 `src/<패키지>` 형식의 code_paths를 가지며, 모든 요구사항은
+domain을 지정한다. design에는 도메인 용어집과 도메인 간 공개 API 사용 방식을 포함한다.
+하네스는 scaffold 전에 도메인 디렉터리를 만든다. 명세·설계의 이름과 API 구조는 제안할 수 있지만 업무 규칙이 빠져 있으면
 needs_input이다. 소스 코드는 생성하지 않는다. 요구사항·시나리오 연결은 기존 CLI의
 계약 검증을 재사용한다. 시나리오마다 CHK-NNN과 tests/test_scenario_NNN.py를 대응시키고
 고정된 unittest discover 명령을 하네스가 생성한다. 모델이 검사 명령을 지정하지 않는다.
@@ -113,7 +118,8 @@ Codex scaffold 단계는 src/와 tests/에 새 파일만 추가한다. 공개 AP
 초기 스캐폴드에서는 일반 unittest 테스트 메서드를 사용하고 subTest를 쓰지 않는다.
 
 공통 CLI로 실제 검사를 실행한다. 각 시나리오에서 하나 이상의 테스트가 실행되고,
-실행한 테스트 수와 오류 수가 같으며, 모든 오류는 src/의 NotImplementedError여야 한다.
+실행한 테스트 수와 오류 수가 같으며, 모든 오류는 해당 시나리오 도메인의 code_paths에서
+발생한 NotImplementedError여야 한다.
 unittest의 결과와 traceback에서 이를 확인한다. 선언된 red_check_ids도 전체 검사와
 일치해야 한다. 빈 테스트, 이미 통과한 구현, import·문법 오류, 테스트 본문에서 직접
 발생시킨 NotImplementedError는 준비 완료가 아니다. 업무 의미의 충족까지 자동 인증하지 않는다.
@@ -158,7 +164,9 @@ python -m harness [--root PROJECT] agent [--requirement ID]
    이미 충분한 실패 테스트가 있으면 그대로 사용한다.
 4. 선택한 요구사항을 다시 실행한다. Codex가 지목한 검사에 일반적인 비영 종료 코드가
    관측되어야 구현 단계로 진행한다. 실행 실패·시간 초과는 Red 증거로 사용하지 않는다.
-5. 구현 단계는 code_paths의 파일만 수정한다. 테스트와 나머지 추적 입력은 고정한다.
+5. 구현 단계는 code_paths의 파일만 수정한다. 선택한 요구사항에 도메인이 있으면 그 도메인의
+   code_paths로 좁힌다. Claude 검토의 수정 요청도 같은 범위로 제한한다. 테스트와 나머지
+   추적 입력은 고정한다.
 6. 구현 후 전체 검사를 실행한다. 선택한 요구사항이 통과하고, 기준 실행에서
    통과했던 검사에 회귀가 없으면 codex 흐름은 완료한다. claude-codex 흐름은 Claude가
    명세·설계·테스트·기준 실행 이후 diff·검사 기록을 검토하고 approved여야 완료한다.

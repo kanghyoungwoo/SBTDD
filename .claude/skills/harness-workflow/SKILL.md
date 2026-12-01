@@ -51,7 +51,8 @@ not confirm remaining usage or perform a model request. Do not install tools, ch
 or log in on the user's behalf merely because doctor reports a problem.
 
 For Claude design and review the manifest uses `agent.workflow = "claude-codex"`. Respect
-`code_paths`, `test_paths` and the contract. Do not edit tests, evidence or commands to obtain
+`code_paths`, `test_paths` and the contract. When the contract defines `domains`, the
+selected requirement's domain `code_paths` bound implementation and review. Do not edit tests, evidence or commands to obtain
 a pass. Do not start simultaneous runs in the same project. Harness has no resume operation;
 a new invocation starts with fresh verification of the current files.
 

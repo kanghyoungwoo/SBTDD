@@ -14,15 +14,17 @@ Harness는 세 가지 개발 방식을 연결해 이 확인 과정을 명시적�
 
 | 계층 | 책임 | 주요 산출물 |
 | --- | --- | --- |
+| DDD — 도메인 주도 설계 (선택) | 도메인 경계와 도메인별 코드 범위를 정의 | 도메인 ID, 도메인별 `code_paths` |
 | SDD — 명세 중심 개발 | 구현할 요구사항과 설계·범위를 정의 | `BRIEF.md`, `SPEC.md`, 요구사항 ID |
 | BDD — 행위 중심 개발 | 관찰 가능한 비즈니스 동작을 구체화 | Given / When / Then 시나리오 |
 | TDD — 테스트 주도 개발 | 실패 확인 → 최소 구현 → 통과·회귀 확인 | 테스트 코드와 실제 실행 기록 |
 
-`harness.json`은 **요구사항 → 시나리오 → 검사 명령**을 연결하는 실행 가능한 계약입니다. 개발자와 AI 실행기가 같은 CLI와 JSON 결과를 사용합니다.
+`harness.json`은 **(도메인 →) 요구사항 → 시나리오 → 검사 명령**을 연결하는 실행 가능한 계약입니다. 개발자와 AI 실행기가 같은 CLI와 JSON 결과를 사용합니다.
 
 ## 주요 기능
 
-- 요구사항·시나리오·acceptance 검사 사이의 참조와 누락 검증
+- 도메인·요구사항·시나리오·acceptance 검사 사이의 참조와 누락 검증
+- 요구사항이 속한 도메인의 코드 경로로 AI 구현·검토 범위 제한
 - 검사별 종료 코드, 출력, 실행 시간과 실패 원인 저장
 - 입력 파일의 해시를 비교해 이전 결과가 오래되었는지 확인
 - 자연어 요구사항으로 빈 Python 프로젝트의 명세·BDD·API 뼈대·테스트 생성
@@ -98,7 +100,7 @@ python -B -m harness --root ../NewProject init --brief examples/new_project_brie
 
 초기화는 다음 순서로 진행합니다.
 
-1. Claude가 요구사항·설계·Given/When/Then을 구조화합니다.
+1. Claude가 도메인 경계·용어집, 요구사항·설계·Given/When/Then을 구조화합니다. 도메인마다 `src/<패키지>` 코드 경로를 정합니다.
 2. Harness가 `BRIEF.md`, `SPEC.md`, `harness.json`과 시나리오별 검사 명령을 만듭니다.
 3. Codex가 `src/`에 미구현 API 뼈대, `tests/`에 실제 기대 결과를 단정하는 unittest 테스트를 작성합니다.
 4. 공통 CLI가 초안을 검사하고, 모든 시나리오의 테스트가 `src/`의 `NotImplementedError` 때문에 실패하는지 확인합니다.
@@ -113,7 +115,7 @@ NewProject/
 ├── BRIEF.md        # 원본 요구사항 사본
 ├── SPEC.md         # 설계·요구사항·비즈니스 시나리오
 ├── harness.json    # 추적 관계·검사 명령·AI 수정 범위
-├── src/            # 미구현 API 뼈대
+├── src/<도메인>/   # 도메인별 미구현 API 뼈대
 ├── tests/          # 시나리오별 테스트
 └── .harness/       # 초안·실행 기록·AI 응답과 로그
 ```
@@ -185,6 +187,26 @@ python -B -m harness --root examples/inventory agent --requirement REQ-STOCK --m
 
 `workflow`는 `claude-codex` 또는 `codex`입니다. 생략하면 Codex 단독 흐름을 사용합니다.
 
+### 도메인 나누기 (DDD, 선택)
+
+`domains`를 추가하면 요구사항을 도메인(bounded context)에 묶고, AI 구현 범위를 그 도메인의 코드로 좁힐 수 있습니다.
+
+```json
+"domains": [
+  {"id": "DOM-INVENTORY", "description": "재고 수량과 예약", "code_paths": ["src/inventory"]},
+  {"id": "DOM-ORDER", "description": "주문 접수와 상태", "code_paths": ["src/order"]}
+],
+"requirements": [
+  {"id": "REQ-STOCK", "domain": "DOM-INVENTORY", "description": "재고가 부족하면 예약을 거절한다."}
+]
+```
+
+- `domains`가 있으면 모든 요구사항에 `domain`이 필요하고, 모든 도메인에 요구사항이 하나 이상 있어야 합니다.
+- 도메인의 `code_paths`는 서로 겹칠 수 없습니다. `agent`가 있으면 `agent.code_paths` 안에 있어야 합니다.
+- `agent --requirement REQ-STOCK`의 구현 단계는 `DOM-INVENTORY`의 `code_paths`만 수정할 수 있습니다. 다른 도메인을 수정하면 `scope_changed`, Claude가 다른 도메인 수정을 요청하면 `review_scope`로 중단합니다.
+- 테스트 단계의 수정 범위는 계속 `agent.test_paths`입니다. 도메인 간 의존 방향은 아직 검사하지 않습니다.
+- `domains`를 생략한 기존 계약은 그대로 동작합니다.
+
 ## AI 역할과 완료 조건
 
 ```mermaid
@@ -206,7 +228,7 @@ flowchart TD
 | --- | --- | --- |
 | Claude 설계 | 기존 명세와 코드에서 구현 계획·테스트 전략 작성 | 읽기 전용 |
 | Codex 테스트 | 기존 실패 테스트를 검토하거나 새 테스트 파일 추가 | `test_paths`에 새 파일만 추가 |
-| Codex 구현 | 선택한 요구사항 구현 및 발생한 회귀 수정 | `code_paths` |
+| Codex 구현 | 선택한 요구사항 구현 및 발생한 회귀 수정 | `code_paths` (도메인이 있으면 해당 도메인의 경로) |
 | 검증 CLI | 실제 검사 실행 및 상태 계산 | 실행 증거 저장 |
 | Claude 검토 | 명세·코드·테스트·diff·검사 증거 검토 | 읽기 전용 |
 
