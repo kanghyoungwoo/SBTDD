@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ from .processes import interrupt_on_term, run_command
 
 EXCLUDED = {".git", ".harness", ".venv", "__pycache__", ".pytest_cache"}
 STATES = ("failed", "stale", "unverified", "passed")
+NEVER_OUTPUTS = {".git", ".harness", ".venv"}
 VENV_WITH_PIP = True
 DISTRIBUTIONS = ("import importlib.metadata as m; print('\\n'.join(sorted("
                  "'%s==%s' % (d.metadata['Name'], d.version) for d in m.distributions())))")
@@ -63,12 +65,33 @@ def validate_environment(environment):
     require(type(timeout) is int and timeout > 0, "environment.timeout_seconds must be a positive integer")
 
 
+def validate_outputs(outputs):
+    text_list(outputs, "outputs")
+    for pattern in outputs:
+        path = Path(pattern)
+        require(not path.is_absolute() and not path.drive and ".." not in path.parts and "\\" not in pattern
+                and not pattern.startswith("/") and path.parts[0] not in NEVER_OUTPUTS,
+                f"outputs: expected a project-relative pattern outside .git, .harness and .venv: {pattern}")
+
+
+def is_output(manifest, name):
+    """True for a generated path the human declared in outputs; tracked inputs are never outputs."""
+    path = Path(name)
+    if name == "harness.json" or path.parts[0] in NEVER_OUTPUTS or any(
+            path == Path(entry) or path.is_relative_to(Path(entry)) for entry in manifest["inputs"]):
+        return False
+    candidates = [path.as_posix(), *(parent.as_posix() for parent in path.parents if parent != Path("."))]
+    return any(fnmatchcase(candidate, pattern) for candidate in candidates for pattern in manifest.get("outputs", []))
+
+
 def load_manifest(root):
     data = read_json(root / "harness.json")
     fields(data, {"version", "inputs", "requirements", "scenarios", "checks"},
-           {"agent", "domains", "environment"}, "harness.json")
+           {"agent", "domains", "environment", "outputs"}, "harness.json")
     if "environment" in data:
         validate_environment(data["environment"])
+    if "outputs" in data:
+        validate_outputs(data["outputs"])
     require(type(data["version"]) is int and data["version"] == 1, "version must be 1")
     text_list(data["inputs"], "inputs")
     definitions = {
@@ -265,14 +288,20 @@ def setup_summary(record):
             "steps": [{key: step[key] for key in ("id", "status", "reason", "exit_code")} for step in record["steps"]]}
 
 
-def read_environment_file(path):
-    """A human-written {setup, timeout_seconds?, network?} file; returns (environment, network)."""
+def read_settings_file(path):
+    """A human-written {setup?, timeout_seconds?, network?, outputs?} file for init and auto."""
     data = read_json(path)
-    fields(data, {"setup"}, {"timeout_seconds", "network"}, "environment file")
-    environment = {key: data[key] for key in ("setup", "timeout_seconds") if key in data}
-    validate_environment(environment)
-    require(type(data.get("network", False)) is bool, "environment file: network must be true or false")
-    return environment, data.get("network", False)
+    fields(data, set(), {"setup", "timeout_seconds", "network", "outputs"}, "settings file")
+    require(bool(data), "settings file: give setup, network or outputs")
+    settings = {"network": data.get("network", False)}
+    require(type(settings["network"]) is bool, "settings file: network must be true or false")
+    if "setup" in data or "timeout_seconds" in data:
+        settings["environment"] = {key: data[key] for key in ("setup", "timeout_seconds") if key in data}
+        validate_environment(settings["environment"])
+    if "outputs" in data:
+        validate_outputs(data["outputs"])
+        settings["outputs"] = data["outputs"]
+    return settings
 
 
 def execute_check(root, check, python=None):

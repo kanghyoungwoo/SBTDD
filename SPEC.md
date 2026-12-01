@@ -43,6 +43,7 @@ Given/When/Then의 원본은 JSON이다. 별도 Gherkin 사본이나 파서를 �
 | REQ-DOMAINS | 선택적인 도메인으로 요구사항을 묶고, 선택한 요구사항의 도메인 코드 경로로 AI 구현·검토 범위를 제한한다. |
 | REQ-SPEC-REVIEW | Codex가 brief 기준으로 명세를 읽기 전용 검수하고, 승인 전에는 scaffold를 시작하지 않는다. |
 | REQ-AUTO | brief에서 모든 요구사항 개발, 독립 QA, brief 근거의 읽기 전용 판정을 거쳐 완료하거나 근거와 함께 멈춘다. |
+| REQ-OUTPUTS | 임시 폴더와 사람이 선언한 outputs의 파일 쓰기는 허용하고, 추적 입력·계약·증거·`.venv`는 계속 보호한다. |
 | REQ-ENVIRONMENT | 사람이 정한 setup으로 세션마다 `.venv`를 새로 만들고, 환경이 바뀐 결과를 stale로 보며, 네트워크는 사람이 허용할 때만 연다. |
 
 ## CLI 계약
@@ -261,10 +262,22 @@ environment가 없는 계약의 기록은 environment가 null이며 기존과 �
 environment와 network는 harness.json에 있으므로 AI가 바꾸면 contract_changed다.
 AI가 `.venv`를 바꾸는 것도 호출 전후 프로젝트 비교에서 범위 위반이다.
 
-init과 auto의 `--environment FILE`은 setup, timeout_seconds, network를 담은 JSON이다.
-init은 초안에서 환경을 만들고 설치된 패키지 목록을 available_packages로 Claude와 Codex에
-전달하며, 그 내용을 AI를 거치지 않고 계약의 environment와 agent.network로 옮긴다.
-초안의 `.venv`는 init이 끝나면 지운다. `--environment`는 `--brief`와 함께만 쓸 수 있다.
+init과 auto의 `--environment FILE`은 setup, timeout_seconds, network, outputs 중 필요한 것을
+담은 사람용 설정 JSON이다. setup이 있으면 init은 초안에서 환경을 만들고 설치된 패키지 목록을
+available_packages로 Claude와 Codex에 전달한다. 설정은 AI를 거치지 않고 계약의 environment,
+agent.network, outputs로 옮긴다. 초안의 `.venv`는 init이 끝나면 지운다.
+`--environment`는 `--brief`와 함께만 쓸 수 있다.
+
+## 생성 파일 계약
+
+테스트와 코드는 스스로 만든 `tempfile.TemporaryDirectory()` 안에서 파일을 자유롭게 쓴다.
+프로젝트 안에 써야 하면 사람이 계약의 선택 필드 `outputs`에 패턴을 적는다.
+패턴은 프로젝트 기준 posix 경로에 fnmatch로 맞추며, 맞는 디렉터리는 그 아래 전체를 덮는다.
+절대 경로, `..`, 역슬래시, `.git`·`.harness`·`.venv`로 시작하는 패턴은 거부한다.
+inputs 안의 경로와 harness.json은 패턴이 맞아도 outputs가 아니다.
+outputs에 해당하는 변경은 AI 호출 전후 비교에서 변경으로도 위반으로도 세지 않고,
+auto의 QA 실행 전후 비교에서도 제외한다. 명세 지침은 파일을 다루는 API가 경로를 인자로
+받게 하고, scaffold·테스트·QA 지침은 임시 폴더와 outputs 밖에 쓰지 않도록 한다.
 
 ## 자동 실행 계약
 
@@ -282,6 +295,7 @@ BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
    반환하고 하네스가 저장한다. Claude의 작업 폴더에는 BRIEF.md, SPEC.md와 init 초안의 src
    stub만 둔다. 하네스는 각 모듈을 `CHK-QA-NNN` 명령으로 실행하고, 실행 중 프로젝트 파일이
    바뀌면 inputs_changed, 증거가 바뀌면 무결성 표시와 함께 evidence_changed로 중단한다.
+   outputs에 해당하는 경로는 이 비교에서 제외한다.
 3. 등록: 통과한 모듈은 해당 요구사항의 모든 시나리오에 연결한 `qa` 검사로 계약에 추가하고
    inputs에 `qa`를 추가한다. 계약 변경과 QA 모듈 폐기는 하네스만 수행한다.
 4. 판정: 실패한 모듈은 Claude가 읽기 전용으로 판정한다. 작업 폴더에는 QA와 같은 파일과

@@ -11,7 +11,7 @@ from .guard import check_integrity, plain_path
 from .processes import interrupt_on_term
 from .claude import invoke_claude
 from .core import (HarnessError, fields, fingerprint, input_files, is_text, load_manifest, prepare_environment,
-                   read_environment_file, require, setup_summary)
+                   read_settings_file, require, setup_summary)
 
 
 SPEC_SCHEMA = {
@@ -51,7 +51,8 @@ nest paths. Use a single domain when the brief describes one coherent capability
 artificially. Assign every requirement to exactly one domain through its domain field.
 Design a minimal public API inside each domain package (for example src.inventory.api), naming
 signatures, state if needed, return values, error behavior, caller preconditions and exclusions
-explicitly in the design Markdown. The design must also contain a glossary of the domain's
+explicitly in the design Markdown. APIs that read or write files take the path as a parameter so
+tests can use a temporary directory. The design must also contain a glossary of the domain's
 ubiquitous language and state how domains interact only through each other's public APIs.
 Write observable Given/When/Then scenarios with concrete inputs and expected outputs. Group
 examples of one coherent capability under one requirement; do not invent extra features.
@@ -162,7 +163,8 @@ def validate_spec_review(value):
     return value
 
 
-def make_manifest(spec, environment=None, network=False):
+def make_manifest(spec, settings=None):
+    settings = settings or {}
     manifest = {
         "version": 1, "inputs": ["BRIEF.md", "SPEC.md", "src", "tests"],
         "agent": {"workflow": "claude-codex", "code_paths": ["src"], "test_paths": ["tests"]},
@@ -172,9 +174,12 @@ def make_manifest(spec, environment=None, network=False):
                                 "-p", f"test_scenario_{i:03}.py"]}
                    for i, scenario in enumerate(spec["scenarios"], 1)],
     }
-    if environment:
-        manifest["environment"] = environment
-        manifest["agent"]["network"] = network
+    # Human-written settings go into the contract unchanged, without passing through an AI.
+    for key in ("environment", "outputs"):
+        if key in settings:
+            manifest[key] = settings[key]
+    if settings.get("network"):
+        manifest["agent"]["network"] = True
     return manifest
 
 
@@ -216,7 +221,8 @@ def is_stub_red(root, result, sources):
 @interrupt_on_term
 def run_init(root, brief_path, timeout_seconds=300, environment_path=None):
     require(type(timeout_seconds) is int and timeout_seconds > 0, "timeout-seconds must be a positive integer")
-    environment, network = read_environment_file(environment_path) if environment_path else (None, False)
+    settings = read_settings_file(environment_path) if environment_path else {}
+    environment = settings.get("environment")
     brief_path = brief_path.resolve()
     brief_bytes = brief_path.read_bytes()
     try:
@@ -288,7 +294,7 @@ def run_init(root, brief_path, timeout_seconds=300, environment_path=None):
             for path in domain["code_paths"]:
                 (draft / path).mkdir(parents=True, exist_ok=True)
         (draft / "SPEC.md").write_text(render_spec(spec), encoding="utf-8")
-        write_json(draft / "harness.json", make_manifest(spec, environment, network))
+        write_json(draft / "harness.json", make_manifest(spec, settings))
         manifest = load_manifest(draft)
         verification_cli(draft, manifest, "check")
         return manifest

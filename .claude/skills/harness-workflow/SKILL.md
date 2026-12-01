@@ -62,6 +62,8 @@ file with pinned versions, then pass it with `--environment`:
 
 Never pick or add packages the user did not approve. Enable `network` only when the user
 explicitly allows Codex network access. Agent and auto rebuild `.venv` once per session.
+If the program must write data inside the project, add the user-approved paths as `outputs`
+(for example `"outputs": ["data"]`); tests otherwise use temporary directories.
 
 ## Existing project
 

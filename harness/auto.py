@@ -8,7 +8,7 @@ import uuid
 
 from .agent import AgentError, current_state, guarded_invoke, run_agent, verification_cli, write_json
 from .claude import invoke_claude
-from .core import (HarnessError, environment_python, execute_check, fields, is_text, load_manifest,
+from .core import (HarnessError, environment_python, execute_check, fields, is_output, is_text, load_manifest,
                    prepare_environment, require, setup_summary)
 from .guard import changed_paths, check_integrity, mark_integrity_violation, plain_path, tree_snapshot
 from .processes import interrupt_on_term
@@ -42,8 +42,10 @@ the way a user accepting the work would.
 Return exactly one module for each requirement in 'slots' as {requirement, content}. Each module
 uses Python >=3.11 and the standard library unittest only, imports the API through src (for
 example src.inventory.api) and has at least one test method with real assertions. No skips,
-expectedFailure, mocks of the API, network, randomness, time dependence or files outside the
-module. The harness saves each module at the slot's path and runs it from the project root.
+expectedFailure, mocks of the API, network, randomness or time dependence. Use files only inside
+a tempfile.TemporaryDirectory() the test creates, or under the context's outputs patterns; never
+write anywhere else in the project. The harness saves each module at the slot's path and runs it
+from the project root.
 A slot with 'previous' and 'judgment' was judged wrong; write a corrected replacement that follows
 the brief and the sentence quoted in the judgment.
 If the brief is too ambiguous to state an expected result, return needs_input with a precise
@@ -280,7 +282,8 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
             if missing:
                 slots = [{"requirement": r["id"], "domain": r.get("domain"), "description": r["description"],
                           "path": slot(r)[1], **rewrites.get(r["id"], {})} for r in missing]
-                response = claude("writer", {"phase": "qa", "slots": slots}, folder, view)
+                response = claude("writer", {"phase": "qa", "slots": slots, "outputs": manifest.get("outputs", [])},
+                                  folder, view)
                 if response["outcome"] == "needs_input":
                     return finish("needs_input", "agent_question", question=response["question"],
                                   message=response["summary"])
@@ -303,7 +306,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                 mark_integrity_violation(root / ".harness", evidence)
                 raise AgentError("evidence_changed", "QA tests changed evidence; history is marked untrusted.",
                                  status="needs_input", changed_files=evidence)
-            changed = [name for name in changed if name.split("/")[0] != ".harness"]
+            changed = [name for name in changed if name.split("/")[0] != ".harness" and not is_output(manifest, name)]
             if changed:
                 raise AgentError("inputs_changed", "QA tests changed project files while running.",
                                  status="needs_input", changed_files=changed)

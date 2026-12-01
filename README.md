@@ -171,7 +171,7 @@ flowchart TD
 - 판정 근거는 SPEC이 아니라 brief입니다. 구현 결함과 QA 오류 판정은 `BRIEF.md`의 문장을 그대로 인용해야 하고, 하네스가 그 문장이 실제로 brief에 있는지 확인합니다(공백은 무시). 없으면 `invalid_response`로 멈춥니다.
 - QA 테스트 폐기와 계약(`harness.json`) 변경은 판정을 받은 하네스만 수행합니다. QA 테스트는 통과했거나 구현 결함으로 판정된 뒤에만 `qa` 종류 검사로 계약에 등록되므로, 판정 없이 수정 루프로 가는 QA 실패는 없습니다.
 - 같은 QA 테스트가 QA 오류로 2번 판정되면 `qa_rejected`, 구현 롤백이 `--max-attempts`(기본 3)를 넘으면 `qa_rollback_limit`으로 멈춥니다.
-- QA 테스트 실행 중 프로젝트 파일이 바뀌면 `inputs_changed`, 증거가 바뀌면 `evidence_changed`로 멈춥니다.
+- QA 테스트 실행 중 프로젝트 파일이 바뀌면 `inputs_changed`, 증거가 바뀌면 `evidence_changed`로 멈춥니다. `outputs`로 선언한 생성 파일은 예외입니다.
 
 모든 판정은 `.harness/auto-runs/<session-id>/`에 남습니다. 라운드별로 QA와 판정이 본 작업 폴더, AI 응답, QA 실행 결과를 저장하고, 폐기한 테스트는 `discarded/`에 보존합니다. `run.json`의 `qa_rounds`에는 판정·인용 문장·폐기 기록이 들어갑니다.
 
@@ -272,15 +272,34 @@ python -B -m harness --root examples/inventory agent --requirement REQ-STOCK --m
 - 버전을 고정해 적어야 세션마다 같은 환경이 만들어집니다. 설치 명령은 내려받은 코드를 실행하므로 신뢰하는 패키지만 적습니다.
 - Codex는 `agent.network`가 `true`일 때만 네트워크를 허용해 실행합니다(`sandbox_workspace_write.network_access`). 두 설정 모두 `harness.json`에 있어 AI가 바꿀 수 없습니다. 네트워크를 허용해도 AI가 `.venv`를 바꾸면 범위 위반으로 멈춥니다. Claude는 원래 읽기 도구만 씁니다.
 
-새 프로젝트에서는 환경 파일을 `--environment`로 넘깁니다. `init`과 `auto`는 초안 단계에서 패키지를 설치하고, 설치된 패키지 목록을 Claude와 Codex에게 알려 그 패키지만 쓰게 합니다. 환경 파일의 내용은 AI를 거치지 않고 그대로 계약에 들어갑니다.
+새 프로젝트에서는 설정 파일을 `--environment`로 넘깁니다. `setup`, `timeout_seconds`, `network`, `outputs`를 필요한 것만 적습니다. `init`과 `auto`는 초안 단계에서 패키지를 설치하고, 설치된 패키지 목록을 Claude와 Codex에게 알려 그 패키지만 쓰게 합니다. 설정 파일의 내용은 AI를 거치지 않고 그대로 계약에 들어갑니다.
 
 ```json
-{"setup": [["{python}", "-m", "pip", "install", "requests==2.32.3"]], "network": false}
+{"setup": [["{python}", "-m", "pip", "install", "requests==2.32.3"]], "network": false, "outputs": ["data"]}
 ```
 
 ```powershell
 python -B -m harness --root ../NewProject auto --brief brief.md --environment environment.json
 ```
+
+## 파일 사용과 생성 파일 (`outputs`)
+
+테스트와 코드는 파일을 쓸 수 있습니다. 다만 위치에 따라 다르게 다룹니다.
+
+| 위치 | 처리 |
+| --- | --- |
+| 테스트가 만든 `tempfile.TemporaryDirectory()` | 언제나 허용. 프로젝트 밖이라 검사와 무관 |
+| `outputs`에 선언한 경로 | 허용. AI 수정 범위 검사와 QA 실행 전후 비교에서 제외 |
+| 그 밖의 프로젝트 경로 | AI 호출 중이면 `scope_changed`, QA 실행 중이면 `inputs_changed` |
+
+```json
+"outputs": ["data", "*.log"]
+```
+
+- 앱이 설계상 프로젝트 안에 데이터를 쓸 때 사람이 선언합니다(AgentWorkflow의 `.gitignore`와 같은 역할). AI는 `harness.json`을 바꿀 수 없으므로 이 목록도 사람만 정합니다.
+- 패턴은 프로젝트 기준 경로에 `fnmatch`로 맞추며, 디렉터리 패턴은 그 아래 전체를 덮습니다.
+- 추적 입력(`inputs`) 안의 경로, `harness.json`, `.git`, `.harness`, `.venv`는 패턴이 맞아도 결코 `outputs`가 되지 않습니다. 그래서 `outputs`로 소스·테스트·증거 보호를 우회할 수 없습니다.
+- 명세 지침은 파일을 다루는 API가 경로를 인자로 받게 설계하도록 요구합니다. 그래야 테스트가 임시 폴더를 넘길 수 있습니다.
 
 ## AI 역할과 완료 조건
 
@@ -328,7 +347,7 @@ Codex 단독 흐름은 Claude 단계를 생략하며, 이미 통과한 대상은
 | `python -m harness --root PROJECT run --requirement ID` | 요구사항 하나에 연결된 검사 실행 |
 | `python -m harness --root PROJECT status` | 현재 입력과 저장된 검사 결과 비교 |
 | `python -m harness --root PROJECT setup` | `.venv`를 새로 만들고 `environment.setup` 실행 |
-| `python -m harness --root PROJECT init --brief FILE` | 빈 프로젝트의 명세·테스트 뼈대 생성 (`--environment FILE`로 패키지 지정) |
+| `python -m harness --root PROJECT init --brief FILE` | 빈 프로젝트의 명세·테스트 뼈대 생성 (`--environment FILE`로 패키지·네트워크·`outputs` 지정) |
 | `python -m harness --root PROJECT agent --requirement ID` | 요구사항 하나의 구현·검증·검토 |
 | `python -m harness --root PROJECT auto --brief FILE` | 새 프로젝트를 명세·개발·독립 QA·판정까지 실행 |
 | `python -m harness --root PROJECT auto` | `init`으로 만든 프로젝트를 이어서 끝까지 실행 |
