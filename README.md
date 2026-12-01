@@ -253,6 +253,35 @@ python -B -m harness --root examples/inventory agent --requirement REQ-STOCK --m
 - 테스트 단계의 수정 범위는 계속 `agent.test_paths`입니다. 도메인 간 의존 방향은 아직 검사하지 않습니다.
 - `domains`를 생략한 기존 계약은 그대로 동작합니다.
 
+## 외부 패키지와 실행 환경
+
+기본은 Harness를 실행한 Python으로 검사합니다. 외부 패키지가 필요하면 **사람이** 설치 명령을 정합니다. AI는 패키지를 설치하지 않습니다.
+
+```json
+"environment": {
+  "setup": [["{python}", "-m", "pip", "install", "requests==2.32.3"]],
+  "timeout_seconds": 600
+},
+"agent": {"workflow": "claude-codex", "code_paths": ["src"], "test_paths": ["tests"], "network": false}
+```
+
+- `agent`와 `auto`는 세션을 시작할 때 `.venv`를 지우고 새로 만든 뒤 `setup` 명령을 차례로 실행합니다. `{python}`은 `.venv`의 Python이고, 검사도 그 Python으로 실행합니다. 같은 세션 안의 검증은 이 환경을 다시 씁니다.
+- `run`과 `status`만 쓸 때는 `python -m harness --root PROJECT setup`으로 환경을 만듭니다. 환경이 없으면 `run`은 오류를 반환합니다.
+- 실행 기록마다 설치된 패키지 목록의 해시를 저장하고, 현재 환경과 다르면 기존 결과를 `stale`로 처리합니다. `setup` 명령은 `harness.json` 안에 있으므로 명령을 바꿔도 모든 결과가 `stale`이 됩니다.
+- 설치 기록은 `.harness/setup-runs/`에 남고, 설치가 실패하면 `environment_setup`으로 멈춥니다.
+- 버전을 고정해 적어야 세션마다 같은 환경이 만들어집니다. 설치 명령은 내려받은 코드를 실행하므로 신뢰하는 패키지만 적습니다.
+- Codex는 `agent.network`가 `true`일 때만 네트워크를 허용해 실행합니다(`sandbox_workspace_write.network_access`). 두 설정 모두 `harness.json`에 있어 AI가 바꿀 수 없습니다. 네트워크를 허용해도 AI가 `.venv`를 바꾸면 범위 위반으로 멈춥니다. Claude는 원래 읽기 도구만 씁니다.
+
+새 프로젝트에서는 환경 파일을 `--environment`로 넘깁니다. `init`과 `auto`는 초안 단계에서 패키지를 설치하고, 설치된 패키지 목록을 Claude와 Codex에게 알려 그 패키지만 쓰게 합니다. 환경 파일의 내용은 AI를 거치지 않고 그대로 계약에 들어갑니다.
+
+```json
+{"setup": [["{python}", "-m", "pip", "install", "requests==2.32.3"]], "network": false}
+```
+
+```powershell
+python -B -m harness --root ../NewProject auto --brief brief.md --environment environment.json
+```
+
 ## AI 역할과 완료 조건
 
 ```mermaid
@@ -298,7 +327,8 @@ Codex 단독 흐름은 Claude 단계를 생략하며, 이미 통과한 대상은
 | `python -m harness --root PROJECT run` | 전체 검사 실행·증거 저장 |
 | `python -m harness --root PROJECT run --requirement ID` | 요구사항 하나에 연결된 검사 실행 |
 | `python -m harness --root PROJECT status` | 현재 입력과 저장된 검사 결과 비교 |
-| `python -m harness --root PROJECT init --brief FILE` | 빈 프로젝트의 명세·테스트 뼈대 생성 |
+| `python -m harness --root PROJECT setup` | `.venv`를 새로 만들고 `environment.setup` 실행 |
+| `python -m harness --root PROJECT init --brief FILE` | 빈 프로젝트의 명세·테스트 뼈대 생성 (`--environment FILE`로 패키지 지정) |
 | `python -m harness --root PROJECT agent --requirement ID` | 요구사항 하나의 구현·검증·검토 |
 | `python -m harness --root PROJECT auto --brief FILE` | 새 프로젝트를 명세·개발·독립 QA·판정까지 실행 |
 | `python -m harness --root PROJECT auto` | `init`으로 만든 프로젝트를 이어서 끝까지 실행 |
@@ -341,6 +371,7 @@ CLI는 JSON 객체를 출력합니다. 검사 프로그램의 출력은 결과�
 │   ├── implement-1/
 │   └── review-1/                  # 검토 응답·changes.diff
 ├── auto-runs/<session-id>/        # auto 기록·QA 라운드·판정·discarded/
+├── setup-runs/                   # 실행 환경 설치 기록과 설치된 패키지 목록
 ├── incidents/                    # 증거 변경 감지 시 보존한 호출 자료
 └── integrity-violation.json       # 증거 변경 감지 시 생성되는 표시
 ```
@@ -376,6 +407,7 @@ AI 호출 자료에는 프롬프트, 응답 스키마, 응답 JSON, 표준 출�
 | `qa_question` | 판정의 질문에 맞게 `BRIEF.md`를 보완하고 `auto` 재실행 |
 | `qa_rejected` | 폐기된 QA 테스트(`discarded/`)와 판정의 인용 문장 검토 |
 | `qa_rollback_limit`, `final_verification` | 남은 QA 실패, 판정과 검증 기록 확인 |
+| `environment_setup` | `environment.steps`와 `.harness/setup-runs/`의 설치 출력 확인 |
 
 잘못된 구조화 응답은 원래 작업을 반복하지 않는 읽기 전용 형식 보정을 한 번 시도합니다. 인증 오류·실행 실패·시간 초과는 같은 방식으로 자동 재호출하지 않습니다.
 
@@ -420,7 +452,7 @@ python -B -m harness status
 
 ## 현재 범위
 
-자연어 초기화는 Python 3.11 이상·표준 라이브러리·unittest 프로젝트를 대상으로 합니다. 기존 프로젝트의 검증은 등록된 명령을 실행하며 필요한 도구와 의존성은 사용자가 준비합니다.
+자연어 초기화는 Python 3.11 이상·표준 라이브러리·unittest 프로젝트를 대상으로 하며, `--environment`로 사람이 지정한 패키지만 추가로 쓸 수 있습니다. 기존 프로젝트의 검증은 등록된 명령을 실행하며 필요한 도구와 의존성은 사용자가 준비합니다.
 
 `agent` 한 번은 요구사항 하나를 처리하고, `auto`가 요구사항 전체와 독립 QA를 차례로 실행합니다. 같은 프로젝트의 동시 실행 조율과 병렬 개발은 지원하지 않습니다. 독립 QA의 격리는 QA에게 주는 입력 파일을 제한하는 방식이며 OS 수준 격리는 아닙니다. wiki 같은 문서화 단계는 아직 없습니다.
 

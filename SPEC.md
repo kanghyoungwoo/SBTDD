@@ -43,6 +43,7 @@ Given/When/Then의 원본은 JSON이다. 별도 Gherkin 사본이나 파서를 �
 | REQ-DOMAINS | 선택적인 도메인으로 요구사항을 묶고, 선택한 요구사항의 도메인 코드 경로로 AI 구현·검토 범위를 제한한다. |
 | REQ-SPEC-REVIEW | Codex가 brief 기준으로 명세를 읽기 전용 검수하고, 승인 전에는 scaffold를 시작하지 않는다. |
 | REQ-AUTO | brief에서 모든 요구사항 개발, 독립 QA, brief 근거의 읽기 전용 판정을 거쳐 완료하거나 근거와 함께 멈춘다. |
+| REQ-ENVIRONMENT | 사람이 정한 setup으로 세션마다 `.venv`를 새로 만들고, 환경이 바뀐 결과를 stale로 보며, 네트워크는 사람이 허용할 때만 연다. |
 
 ## CLI 계약
 
@@ -50,6 +51,7 @@ Given/When/Then의 원본은 JSON이다. 별도 Gherkin 사본이나 파서를 �
 python -m harness [--root PROJECT] check
 python -m harness [--root PROJECT] run [--requirement ID]
 python -m harness [--root PROJECT] status
+python -m harness [--root PROJECT] setup
 ```
 
 각 명령은 표준 출력으로 JSON 객체 하나를 출력한다. 스키마 버전은 1이다.
@@ -96,7 +98,7 @@ stale로 취급한다. `inputs` 밖의 파일, OS·환경변수·외부 서비�
 ## 신규 프로젝트 초기화 계약
 
 ```text
-python -m harness --root PROJECT init --brief FILE [--timeout-seconds 300]
+python -m harness --root PROJECT init --brief FILE [--timeout-seconds 300] [--environment FILE]
 ```
 
 FILE은 현재 작업 디렉터리 기준 UTF-8 자연어 요구 파일이다. PROJECT는 아직 없거나
@@ -233,6 +235,36 @@ Codex 응답은 `outcome`(continue/needs_input), `summary`, `question`, `red_che
 질문은 needs_input일 때 필수이며, 테스트 단계의 continue는 실패 검사 ID를 포함해야 한다.
 실제 실패를 assertion 오류로 해석하는 판단은 여전히 모델과 검토자의 책임이다.
 실행기는 테스트 단계와 구현 단계를 분리하고 관측된 실패·통과를 기록한다.
+
+## 실행 환경 계약
+
+계약의 선택 필드 `environment`는 사람이 정한 설치 명령이다.
+
+```json
+"environment": {"setup": [["{python}", "-m", "pip", "install", "requests==2.32.3"]], "timeout_seconds": 600}
+```
+
+setup은 비어 있지 않은 명령 배열 목록이고 timeout_seconds는 명령별 제한(기본 600초)이다.
+environment가 있으면 하네스가 `.venv`를 지우고 새로 만든 뒤 setup을 차례로 실행한다.
+`{python}`은 `.venv`의 Python으로 치환하며 검사도 그 Python으로 실행한다. agent와 auto는
+세션 시작 시 한 번 환경을 다시 만들고, auto가 호출하는 agent는 그 환경을 다시 쓴다.
+`setup` 명령은 같은 작업을 단독으로 수행한다. 환경이 없으면 run은 오류다.
+설치 결과와 패키지 목록은 `.harness/setup-runs/<run-id>.json`에 저장하고, 실패하면
+agent와 auto는 AI 호출 전에 needs_input(environment_setup)으로 중단한다.
+
+run 기록은 설치된 패키지 목록(`importlib.metadata`)의 해시를 environment로 저장한다.
+실행 전후 해시가 다르면 stale, 기록의 해시가 현재 환경과 다르면 그 결과를 stale로 본다.
+environment가 없는 계약의 기록은 environment가 null이며 기존과 같이 동작한다.
+
+`agent.network`(기본 false)가 true일 때만 Codex workspace-write 호출에
+`sandbox_workspace_write.network_access=true`를 전달한다. 읽기 전용 호출에는 전달하지 않는다.
+environment와 network는 harness.json에 있으므로 AI가 바꾸면 contract_changed다.
+AI가 `.venv`를 바꾸는 것도 호출 전후 프로젝트 비교에서 범위 위반이다.
+
+init과 auto의 `--environment FILE`은 setup, timeout_seconds, network를 담은 JSON이다.
+init은 초안에서 환경을 만들고 설치된 패키지 목록을 available_packages로 Claude와 Codex에
+전달하며, 그 내용을 AI를 거치지 않고 계약의 environment와 agent.network로 옮긴다.
+초안의 `.venv`는 init이 끝나면 지운다. `--environment`는 `--brief`와 함께만 쓸 수 있다.
 
 ## 자동 실행 계약
 

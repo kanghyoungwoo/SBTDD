@@ -3,10 +3,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
 import uuid
+import venv
 
 from .guard import changed_paths, check_integrity, mark_integrity_violation, plain_path, tree_snapshot
 from .processes import interrupt_on_term, run_command
@@ -14,6 +16,9 @@ from .processes import interrupt_on_term, run_command
 
 EXCLUDED = {".git", ".harness", ".venv", "__pycache__", ".pytest_cache"}
 STATES = ("failed", "stale", "unverified", "passed")
+VENV_WITH_PIP = True
+DISTRIBUTIONS = ("import importlib.metadata as m; print('\\n'.join(sorted("
+                 "'%s==%s' % (d.metadata['Name'], d.version) for d in m.distributions())))")
 
 
 class HarnessError(ValueError):
@@ -48,9 +53,22 @@ def read_json(path):
         raise HarnessError(f"Invalid JSON in {path.name}: {error}") from error
 
 
+def validate_environment(environment):
+    fields(environment, {"setup"}, {"timeout_seconds"}, "environment")
+    require(isinstance(environment["setup"], list) and bool(environment["setup"]),
+            "environment.setup must be a nonempty array of commands")
+    for command in environment["setup"]:
+        text_list(command, "environment.setup command")
+    timeout = environment.get("timeout_seconds", 600)
+    require(type(timeout) is int and timeout > 0, "environment.timeout_seconds must be a positive integer")
+
+
 def load_manifest(root):
     data = read_json(root / "harness.json")
-    fields(data, {"version", "inputs", "requirements", "scenarios", "checks"}, {"agent", "domains"}, "harness.json")
+    fields(data, {"version", "inputs", "requirements", "scenarios", "checks"},
+           {"agent", "domains", "environment"}, "harness.json")
+    if "environment" in data:
+        validate_environment(data["environment"])
     require(type(data["version"]) is int and data["version"] == 1, "version must be 1")
     text_list(data["inputs"], "inputs")
     definitions = {
@@ -121,9 +139,10 @@ def load_manifest(root):
     scopes = {}
     if "agent" in data:
         settings = data["agent"]
-        fields(settings, {"code_paths", "test_paths"}, {"workflow"}, "agent")
+        fields(settings, {"code_paths", "test_paths"}, {"workflow", "network"}, "agent")
         require(settings.get("workflow", "codex") in ("codex", "claude-codex"),
                 "agent.workflow must be codex or claude-codex")
+        require(type(settings.get("network", False)) is bool, "agent.network must be true or false")
         for name in ("code_paths", "test_paths"):
             scopes[name] = scope_paths(settings[name], f"agent.{name}")
         require(not any(code.is_relative_to(test) or test.is_relative_to(code)
@@ -185,8 +204,79 @@ def aggregate(states):
     return next(state for state in STATES if state in states)
 
 
-def execute_check(root, check):
-    command = [sys.executable if part == "{python}" else part for part in check["command"]]
+def venv_python(root):
+    return root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def environment_python(root, manifest):
+    if "environment" not in manifest:
+        return sys.executable
+    require(venv_python(root).is_file(), "The project environment is not prepared; run "
+            "'python -m harness --root PROJECT setup' (agent and auto prepare it automatically).")
+    return str(venv_python(root))
+
+
+def installed_packages(python):
+    process = run_command([str(python), "-I", "-c", DISTRIBUTIONS], text=True, encoding="utf-8",
+                          errors="replace", timeout=120)
+    require(process.returncode == 0, f"Cannot list installed packages: {process.stderr[-2000:]}")
+    return process.stdout.splitlines()
+
+
+def environment_state(root, manifest):
+    """Hash of the installed package list; a different hash makes earlier results stale."""
+    if "environment" not in manifest:
+        return None
+    if not venv_python(root).is_file():
+        return "unprepared"
+    return hashlib.sha256("\n".join(installed_packages(venv_python(root))).encode("utf-8")).hexdigest()
+
+
+def prepare_environment(root, environment):
+    """Rebuild .venv from scratch and run the human-defined setup commands in it."""
+    started = datetime.now(timezone.utc)
+    run_id = started.strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
+    path = root / ".venv"
+    plain_path(path)
+    if path.exists():
+        shutil.rmtree(path)
+    venv.EnvBuilder(with_pip=VENV_WITH_PIP).create(path)
+    steps = []
+    for index, command in enumerate(environment["setup"], 1):
+        steps.append(execute_check(root, {"id": f"SETUP-{index}", "command": command,
+                                          "timeout_seconds": environment.get("timeout_seconds", 600)},
+                                   str(venv_python(root))))
+        if steps[-1]["status"] != "passed":
+            break
+    passed = all(step["status"] == "passed" for step in steps)
+    directory = root / ".harness" / "setup-runs"
+    plain_path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    record = {"schema_version": 1, "command": "setup", "run_id": run_id, "started_at": started.isoformat(),
+              "finished_at": datetime.now(timezone.utc).isoformat(), "status": "passed" if passed else "failed",
+              "steps": steps, "packages": installed_packages(venv_python(root)) if passed else [],
+              "record": f".harness/setup-runs/{run_id}.json"}
+    (directory / f"{run_id}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return record
+
+
+def setup_summary(record):
+    return {"status": record["status"], "record": record["record"],
+            "steps": [{key: step[key] for key in ("id", "status", "reason", "exit_code")} for step in record["steps"]]}
+
+
+def read_environment_file(path):
+    """A human-written {setup, timeout_seconds?, network?} file; returns (environment, network)."""
+    data = read_json(path)
+    fields(data, {"setup"}, {"timeout_seconds", "network"}, "environment file")
+    environment = {key: data[key] for key in ("setup", "timeout_seconds") if key in data}
+    validate_environment(environment)
+    require(type(data.get("network", False)) is bool, "environment file: network must be true or false")
+    return environment, data.get("network", False)
+
+
+def execute_check(root, check, python=None):
+    command = [python or sys.executable if part == "{python}" else part for part in check["command"]]
     result = {"id": check["id"], "command": command, "status": "failed", "exit_code": None,
               "stdout": "", "stderr": "", "reason": "exit_code"}
     started = time.monotonic()
@@ -220,6 +310,8 @@ def run_checks(root, manifest, before, requirement=None):
     scenario_ids = {s["id"] for s in manifest["scenarios"]
                     if requirement is None or s["requirement"] == requirement}
     checks = [c for c in manifest["checks"] if scenario_ids.intersection(c["scenarios"])]
+    python = environment_python(root, manifest)
+    environment = environment_state(root, manifest)
     started = datetime.now(timezone.utc)
     run_id = started.strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
     evidence = root / ".harness"
@@ -228,7 +320,7 @@ def run_checks(root, manifest, before, requirement=None):
     interrupted = None
     for index, check in enumerate(checks):
         try:
-            results.append(execute_check(root, check))
+            results.append(execute_check(root, check, python))
         except KeyboardInterrupt as error:
             interrupted = getattr(error, "signal_name", "SIGINT")
             for pending in checks[index:]:
@@ -242,14 +334,15 @@ def run_checks(root, manifest, before, requirement=None):
     snapshot_error = None
     try:
         after = fingerprint(root, manifest)
+        environment_after = environment_state(root, manifest)
     except (HarnessError, OSError) as error:
-        after = None
+        after = environment_after = None
         snapshot_error = str(error)
-    stable = before == after and not interrupted and not evidence_changes
+    stable = before == after and environment == environment_after and not interrupted and not evidence_changes
     record = {
         "schema_version": 1, "command": "run", "run_id": run_id,
         "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
-        "fingerprint": before, "fingerprint_after": after, "stable": stable,
+        "fingerprint": before, "fingerprint_after": after, "environment": environment, "stable": stable,
         "status": aggregate([r["status"] for r in results]) if stable else "stale",
         "results": results,
     }
@@ -295,17 +388,18 @@ def project_status(root, manifest, current):
         record = read_record(path)
         for result in record["results"]:
             latest[result["id"]] = (record, result)
-    return status_from_latest(manifest, current, latest)
+    return status_from_latest(manifest, current, latest, environment_state(root, manifest))
 
 
-def status_from_latest(manifest, current, latest):
+def status_from_latest(manifest, current, latest, environment=None):
     checks = []
     for check in manifest["checks"]:
         item = {"id": check["id"], "kind": check["kind"], "status": "unverified",
                 "run_id": None, "last_result": None}
         if check["id"] in latest:
             record, result = latest[check["id"]]
-            state = result["status"] if record["stable"] and record["fingerprint"] == current else "stale"
+            fresh = record["fingerprint"] == current and record.get("environment") == environment
+            state = result["status"] if record["stable"] and fresh else "stale"
             item.update(status=state, run_id=record["run_id"], last_result=result["status"])
         checks.append(item)
     check_states = {c["id"]: c["status"] for c in checks}

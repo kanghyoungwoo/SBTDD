@@ -390,7 +390,7 @@ class InitTests(unittest.TestCase):
                 patch("harness.__main__.load_manifest", side_effect=AssertionError("Must not load an existing contract")), \
                 patch("builtins.print"):
             self.assertEqual(main(), 0)
-        initialize.assert_called_once_with(self.root, self.brief, 300)
+        initialize.assert_called_once_with(self.root, self.brief, 300, None)
 
 
 if __name__ == "__main__":

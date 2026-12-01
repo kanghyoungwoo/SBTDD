@@ -8,7 +8,8 @@ import uuid
 
 from .agent import AgentError, current_state, guarded_invoke, run_agent, verification_cli, write_json
 from .claude import invoke_claude
-from .core import HarnessError, execute_check, fields, is_text, load_manifest, require
+from .core import (HarnessError, environment_python, execute_check, fields, is_text, load_manifest,
+                   prepare_environment, require, setup_summary)
 from .guard import changed_paths, check_integrity, mark_integrity_violation, plain_path, tree_snapshot
 from .processes import interrupt_on_term
 from .spec import run_init
@@ -160,12 +161,14 @@ def details(result):
 
 
 @interrupt_on_term
-def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300):
+def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environment_path=None):
     require(type(max_attempts) is int and max_attempts > 0, "max-attempts must be a positive integer")
     require(type(timeout_seconds) is int and timeout_seconds > 0, "timeout-seconds must be a positive integer")
     require((root / "harness.json").exists() == (brief_path is None),
             "Use --brief to start a new project; continue an initialized project without --brief")
-    init = run_init(root, brief_path, timeout_seconds) if brief_path is not None else None
+    require(environment_path is None or brief_path is not None,
+            "--environment applies only with --brief; edit environment in harness.json for an existing project")
+    init = run_init(root, brief_path, timeout_seconds, environment_path) if brief_path is not None else None
     started = datetime.now(timezone.utc)
     session_id = started.strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
     directory = root / ".harness" / "auto-runs" / session_id
@@ -185,7 +188,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300):
         return report
 
     def develop(requirement, cause):
-        result = run_agent(root, load_manifest(root), requirement, max_attempts, timeout_seconds)
+        result = run_agent(root, load_manifest(root), requirement, max_attempts, timeout_seconds, prepare=False)
         report["requirements"].append({"id": requirement, "cause": cause, "status": result["status"],
                                        "reason": result["reason"], "record": result["record"]})
         report["project_status"] = result["project_status"]
@@ -241,6 +244,15 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300):
         brief = (root / "BRIEF.md").read_text(encoding="utf-8-sig")
         manifest = load_manifest(root)
         requirements = manifest["requirements"]
+        if "environment" in manifest:
+            # One fresh environment per auto session; the agent runs below reuse it.
+            setup = prepare_environment(root, manifest["environment"])
+            report["environment"] = setup_summary(setup)
+            save()
+            if setup["status"] != "passed":
+                return finish("needs_input", "environment_setup",
+                              message="The environment setup failed; inspect environment.steps and its record.")
+        python = environment_python(root, manifest)
         state = current_state(manifest, verification_cli(root, manifest, "run"))
         completed = completed_requirements(root)
         for requirement, status in zip(requirements, state["requirements"]):
@@ -283,7 +295,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300):
                     target.write_text(test["content"], encoding="utf-8")
                 entry["written"] = [slot(r)[0] for r in missing]
             before = tree_snapshot(root)
-            results = {r["id"]: execute_check(root, qa_check(manifest, r)) for r in pending}
+            results = {r["id"]: execute_check(root, qa_check(manifest, r), python) for r in pending}
             changed = changed_paths(before, tree_snapshot(root))
             write_json(folder / "results.json", list(results.values()))
             evidence = [name for name in changed if name.split("/")[0] == ".harness"]

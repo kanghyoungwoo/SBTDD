@@ -53,6 +53,16 @@ based on the brief. To keep one human checkpoint, run `init`, let the user confi
 run `auto` without `--brief`. After a stop, rerun `auto` without `--brief`; it re-verifies the
 current files and continues. Never edit QA modules, discarded tests or judgments to get a pass.
 
+If the program needs third-party packages, agree on them with the user and write an environment
+file with pinned versions, then pass it with `--environment`:
+
+```json
+{"setup": [["{python}", "-m", "pip", "install", "PACKAGE==VERSION"]], "network": false}
+```
+
+Never pick or add packages the user did not approve. Enable `network` only when the user
+explicitly allows Codex network access. Agent and auto rebuild `.venv` once per session.
+
 ## Existing project
 
 ```text
@@ -89,6 +99,7 @@ a new invocation starts with fresh verification of the current files.
 | `qa_rejected` | Show the discarded QA modules and the quoted brief sentences; QA and the brief disagreed twice, so ask the user. |
 | `qa_rollback_limit`, `final_verification` | Explain the remaining QA failures and judgments; do not raise `--max-attempts` without addressing the cause. |
 | `inputs_changed` | Show `changed_files` and find what changed files during the run before rerunning. |
+| `environment_setup` | Show the failing setup step and its output from `.harness/setup-runs/`; fix the setup with the user, not by editing tests. |
 
 Exit codes are 0 for success/ready, 1 for incomplete work or needed input, and 2 for errors.
 `status` reports historical test evidence, not a fresh independent QA verdict. Run checks again
