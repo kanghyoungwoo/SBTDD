@@ -188,35 +188,73 @@ def unresolved_defects(root, manifest, requirement):
 QA_ID = re.compile(r"CHK-QA-(\d{3,})")
 
 
-def qa_slots(root, manifest):
-    """Pins every requirement to one QA check ID and module path, independent of the contract's order.
-    A registered qa check belongs to the requirement of its scenarios and keeps its ID and file. A module
-    written but not registered yet keeps the owner that its auto run recorded in qa_slots. Any other
-    requirement takes its position in the requirements array, as before, or else the smallest free number."""
-    ids = [r["id"] for r in manifest["requirements"]]
+QA_FILE = re.compile(r"test_qa_(\d{3,})\.py")
+
+
+def qa_covered(manifest):
+    """Requirements whose independent QA is registered: a qa check linked to one of their scenarios.
+    The check's ID alone proves nothing; an acceptance check may be named CHK-QA-NNN."""
     requirement_of = {s["id"]: s["requirement"] for s in manifest["scenarios"]}
-    numbers, taken = {}, set()
-    for check in manifest["checks"]:
-        match = QA_ID.fullmatch(check["id"])
-        if check["kind"] == "qa" and match:
-            taken.add(int(match.group(1)))
-            for owner in sorted({requirement_of[s] for s in check["scenarios"]}):
-                numbers.setdefault(owner, int(match.group(1)))
-    recorded = {}
-    for path in sorted((root / ".harness" / "auto-runs").glob("*/run.json")):
-        recorded.update(json.loads(path.read_text(encoding="utf-8")).get("qa_slots", {}))
-    candidates = [(requirement, QA_ID.fullmatch(recorded.get(requirement, ""))) for requirement in ids]
-    candidates = [*((r, int(m.group(1))) for r, m in candidates if m), *((r, i) for i, r in enumerate(ids, 1))]
-    for requirement, number in candidates:
-        if requirement not in numbers and number not in taken:
+    return {requirement_of[s] for check in manifest["checks"] if check["kind"] == "qa" for s in check["scenarios"]}
+
+
+def written_owners(root):
+    """requirement -> QA number written for it, from every auto record: the slots named in each QA writer
+    request (records from before qa_slots) and the qa_slots record itself. Later records win."""
+    owners = {}
+    for record in sorted((root / ".harness" / "auto-runs").glob("*/run.json")):
+        prompts = sorted(record.parent.glob("qa-*/writer/prompt.txt"), key=lambda p: int(p.parent.parent.name[3:]))
+        for prompt in prompts:
+            context = json.loads(prompt.read_text(encoding="utf-8").split("\nContext:\n", 1)[1])
+            for slot in context.get("slots", []):
+                match = QA_FILE.fullmatch(slot["path"].rsplit("/", 1)[-1])
+                if match:
+                    owners[slot["requirement"]] = int(match.group(1))
+        for requirement, check in json.loads(record.read_text(encoding="utf-8")).get("qa_slots", {}).items():
+            match = QA_ID.fullmatch(check)
+            if match:
+                owners[requirement] = int(match.group(1))
+    return owners
+
+
+def qa_slots(root, manifest):
+    """Pins every requirement without registered QA to one QA check ID and module path, independent of the
+    contract's order. A module written but not registered keeps the owner its auto records name. Any
+    other requirement takes its position in the requirements array, as before, or else the smallest
+    number that no check ID and no existing module uses. A module whose owner no record names is never
+    handed out by position: auto stops with needs_input (qa_owner_unknown) and keeps it."""
+    ids = [r["id"] for r in manifest["requirements"]]
+    covered = qa_covered(manifest)
+    taken = {int(m.group(1)) for m in (QA_ID.fullmatch(check["id"]) for check in manifest["checks"]) if m}
+    files = {int(m.group(1)) for m in (QA_FILE.fullmatch(p.name) for p in (root / "qa").glob("test_qa_*.py")) if m}
+    owners = written_owners(root)
+    numbers = {}
+    for requirement in ids:
+        number = owners.get(requirement)
+        if requirement not in covered and number is not None and number not in taken:
             numbers[requirement] = number
             taken.add(number)
+    unknown = files - taken - set(owners.values())
+    taken |= files
+    orphaned = []
+    for position, requirement in enumerate(ids, 1):
+        if requirement in covered or requirement in numbers:
+            continue
+        if position in unknown:
+            orphaned.append(f"qa/test_qa_{position:03}.py")
+        elif position not in taken:
+            numbers[requirement] = position
+            taken.add(position)
+    if orphaned:
+        raise AgentError("qa_owner_unknown", f"No auto record names the requirement that wrote {orphaned}, so the "
+                         "harness will not assign them by contract position. Delete the modules to have QA rewritten, "
+                         "or restore the auto records that wrote them, then rerun.", status="needs_input",
+                         qa_files=orphaned)
     for requirement in ids:
-        if requirement not in numbers:
+        if requirement not in covered and requirement not in numbers:
             numbers[requirement] = next(n for n in range(1, len(taken) + 2) if n not in taken)
             taken.add(numbers[requirement])
-    return {requirement: (f"CHK-QA-{numbers[requirement]:03}", f"qa/test_qa_{numbers[requirement]:03}.py")
-            for requirement in ids}
+    return {requirement: (f"CHK-QA-{number:03}", f"qa/test_qa_{number:03}.py") for requirement, number in numbers.items()}
 
 
 def integrity_reason(result):
@@ -333,8 +371,9 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         state = current_state(manifest, verification_cli(root, manifest, "run"))
         latest = latest_attempts(root)
         statuses = {status["id"]: status["status"] for status in state["requirements"]}
-        # Prerequisites first; the contract array and the QA slots keep their order.
-        for requirement in requirement_order(requirements):
+        # Prerequisites first, here and in QA rework; the contract array and the QA slots keep their order.
+        order = requirement_order(requirements)
+        for requirement in order:
             # A stale approval needs only a review, which waits for the final fingerprint below.
             if statuses[requirement["id"]] == "passed" and approved(latest.get(requirement["id"]), use_claude):
                 report["requirements"].append({"id": requirement["id"], "cause": "development",
@@ -348,8 +387,8 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         qa_errors, rewrites = {}, {}
         while True:
             manifest = load_manifest(root)
-            registered = {check["id"] for check in manifest["checks"]}
-            pending = [r for r in requirements if slot(r)[0] not in registered]
+            covered = qa_covered(manifest)
+            pending = [r for r in requirements if r["id"] not in covered]
             if not pending:
                 break
             entry = {"round": len(report["qa_rounds"]) + 1, "written": [], "results": [], "registered": [],
@@ -465,7 +504,9 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                                   message=f"{check_id} was judged a QA error twice; inspect the discarded tests "
                                           "and the brief before rerunning.")
 
-            defects = [r for r in failed if verdicts[slot(r)[0]]["verdict"] == "implementation_defect"]
+            # Rework follows the development order, so a prerequisite is repaired before the requirements on it.
+            judged_defect = {r["id"] for r in failed if verdicts[slot(r)[0]]["verdict"] == "implementation_defect"}
+            defects = [r for r in order if r["id"] in judged_defect]
             if defects:
                 if report["qa_rollbacks"] == max_attempts:
                     return finish("failed", "qa_rollback_limit",

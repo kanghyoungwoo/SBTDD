@@ -92,6 +92,9 @@ class FakeAI:
         self.test.assertEqual((root / APP).read_text(encoding="utf-8"), STUB)
         self.test.assertFalse((root / "tests").exists())
         if phase == "qa":
+            # Like the real Claude call, leave the request in the call's evidence.
+            (directory / "prompt.txt").write_text("QA instructions\nContext:\n" + json.dumps(context, ensure_ascii=False),
+                                                  encoding="utf-8")
             return {"outcome": "continue", "summary": "QA modules", "question": "",
                     "tests": [{"requirement": slot["requirement"], "content": self.qa(slot)}
                               for slot in context["slots"]]}
@@ -254,6 +257,68 @@ class AutoTests(unittest.TestCase):
         self.assertEqual({key: check["scenarios"] for key, check in self.qa_checks().items()},
                          {"CHK-QA-001": ["SCN-VALUE"], "CHK-QA-002": ["SCN-DOUBLE"]})
         self.assertEqual([r["id"] for r in load_manifest(self.root)["requirements"]], ["REQ-DOUBLE", "REQ-VALUE"])
+
+    def legacy_pending_qa(self):
+        """Two QA modules wait for judgment in a record from before qa_slots; then the contract is reordered."""
+        fake = FakeAI(self, judge=lambda failure: verdict(failure["check"], "needs_input"),
+                      qa=lambda slot: WRONG_VALUE if slot["requirement"] == "REQ-VALUE" else GOOD[slot["requirement"]])
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(result["reason"], "qa_question", result)
+        record = self.root / result["record"]
+        legacy = json.loads(record.read_text(encoding="utf-8"))
+        del legacy["qa_slots"]
+        record.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+        self.reverse_requirements()
+        return record.parent
+
+    def test_legacy_pending_qa_owner_is_restored_from_the_writer_request(self):
+        self.legacy_pending_qa()
+        resumed = FakeAI(self, judge=lambda failure: verdict(failure["check"], "needs_input"))
+        result = self.run_auto(resumed)
+        self.assertEqual(result["reason"], "qa_question", result)
+        self.assertNotIn("qa", resumed.phases("claude"))
+        self.assertEqual(sorted((f["check"], f["requirement"]) for f in resumed.contexts("qa_judge")[0]["failures"]),
+                         [("CHK-QA-001", "REQ-VALUE"), ("CHK-QA-002", "REQ-DOUBLE")])
+
+    def test_legacy_pending_qa_without_an_owner_stops_and_keeps_the_modules(self):
+        for prompt in self.legacy_pending_qa().glob("qa-*/writer/prompt.txt"):
+            prompt.unlink()
+        resumed = FakeAI(self)
+        result = self.run_auto(resumed)
+        self.assertEqual((result["status"], result["reason"]), ("needs_input", "qa_owner_unknown"), result)
+        self.assertEqual(result["qa_files"], ["qa/test_qa_001.py", "qa/test_qa_002.py"])
+        self.assertEqual(resumed.phases("claude"), [])
+        self.assertEqual((self.root / "qa" / "test_qa_001.py").read_text(encoding="utf-8"), WRONG_VALUE)
+        self.assertEqual((self.root / "qa" / "test_qa_002.py").read_text(encoding="utf-8"), GOOD["REQ-DOUBLE"])
+
+    def test_check_named_like_qa_does_not_stand_in_for_independent_qa(self):
+        self.assertEqual(self.run_auto(FakeAI(self, implementation=FIXED), brief_path=self.brief)["reason"],
+                         "qa_verified")
+        manifest = json.loads((self.root / "harness.json").read_text(encoding="utf-8"))
+        manifest["checks"] = [check for check in manifest["checks"] if check["id"] != "CHK-QA-001"]
+        next(check for check in manifest["checks"] if check["id"] == "CHK-001")["id"] = "CHK-QA-001"
+        (self.root / "harness.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        rerun = FakeAI(self, implementation=FIXED)
+        result = self.run_auto(rerun)
+        self.assertEqual((result["status"], result["reason"]), ("passed", "qa_verified"), result)
+        self.assertEqual([(s["requirement"], s["path"]) for context in rerun.contexts("qa") for s in context["slots"]],
+                         [("REQ-VALUE", "qa/test_qa_003.py")])
+        self.assertEqual({c["id"]: (c["kind"], c["scenarios"]) for c in load_manifest(self.root)["checks"]
+                          if c["id"].startswith("CHK-QA-")},
+                         {"CHK-QA-001": ("acceptance", ["SCN-VALUE"]), "CHK-QA-002": ("qa", ["SCN-DOUBLE"]),
+                          "CHK-QA-003": ("qa", ["SCN-VALUE"])})
+
+    def test_qa_defects_are_reworked_in_dependency_order(self):
+        spec = specification()
+        spec["requirements"][0]["depends_on"] = ["REQ-DOUBLE"]
+        fake = FakeAI(self, spec=spec,
+                      qa=lambda slot: WRONG_VALUE if slot["requirement"] == "REQ-VALUE" else GOOD[slot["requirement"]])
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(self.verdicts(result), [("CHK-QA-001", "implementation_defect"),
+                                                 ("CHK-QA-002", "implementation_defect")])
+        reworks = [(r["id"], r["cause"]) for r in result["requirements"] if r["cause"].startswith("CHK-QA-")]
+        self.assertEqual(reworks[0], ("REQ-DOUBLE", "CHK-QA-002"), result["requirements"])
 
     def test_prerequisites_are_developed_first_without_moving_contract_or_qa_ids(self):
         spec = specification()
