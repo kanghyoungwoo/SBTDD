@@ -350,7 +350,30 @@ def reviewed_inputs(root, record):
     return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
 
+def latest_attempts(root, exclude=None):
+    latest, unresolved = {}, {}
+    for path in sorted((root / ".harness" / "agent-runs").glob("*/run.json")):
+        if path.parent == exclude:
+            continue
+        record = json.loads(path.read_text(encoding="utf-8"))
+        requirement = record.get("requirement")
+        if record.get("status") == "passed" and record.get("review_status") == "approved":
+            unresolved.pop(requirement, None)
+        else:
+            for phase in record.get("phases", []):
+                if phase.get("phase") == "review" and phase.get("status") == "completed":
+                    response = phase["response"]
+                    if response["verdict"] == "changes_requested":
+                        unresolved[requirement] = response
+        if requirement in unresolved:
+            record["pending_review"] = unresolved[requirement]
+        latest[requirement] = record
+    return latest
+
+
 def last_review(record):
+    if record and "pending_review" in record:
+        return record["pending_review"]
     reviews = [p["response"] for p in (record or {}).get("phases", [])
                if p.get("phase") == "review" and p.get("status") == "completed"]
     return reviews[-1] if reviews else None
@@ -531,8 +554,10 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
                 if review["verdict"] == "approved":
                     return finish("passed", "verified_reviewed")
                 return finish("failed", "review_rejected")
+            if previous is None:
+                review = last_review(latest_attempts(root, exclude=directory).get(requirement))
             design = call_claude("design", 0, baseline)
-            if target_passed:
+            if target_passed and not (review and review["verdict"] == "changes_requested"):
                 review = call_claude("review", 0, baseline)
                 if review["verdict"] == "approved":
                     return finish("passed", "verified_reviewed")

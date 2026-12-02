@@ -293,7 +293,9 @@ BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
    요구사항의 최신 agent 실행(세션 ID 순 마지막 기록)이 승인 상태이고 현재 통과하면 개발을
    건너뛴다. 승인 상태는 status가 passed이고, claude-codex 흐름이면 review_status도 approved인
    것이다. 과거 승인은 최신 실행을 대신하지 않는다. 최신 실행이 거절·중단·실행 중이거나 기록이
-   없으면 다시 개발하고, 최신 실행의 마지막 검토 응답을 previous_review로 이어받는다. 지문이
+   없으면 다시 개발한다. 수정 요청은 새 승인으로 완료될 때까지 이어받는다. 그 사이 설계 중단이나
+   Red 미관측이 반복되어도 지적을 보존하며, 현재 검사가 Green이면 테스트 단계에서 Red를
+   확인한 뒤 구현·검토한다. Red를 관측할 수 없으면 red_not_observed로 중단한다. 지문이
    달라진 승인은 여기서 검토하지 않고 6단계에서 검토한다. agent가 passed가 아니면 그 결과로
    중단한다.
 2. 독립 QA: QA 검사가 없는 요구사항마다 Claude가 `qa/test_qa_NNN.py` 모듈 하나를 JSON으로
@@ -321,7 +323,9 @@ BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
    직전 승인 사본 이후의 diff, F의 검사 기록을 받는다. 검토 기록은 `.harness/`에만 쓰므로 F는
    바뀌지 않는다. 수정 요청은 failed(review_rejected), 질문은 needs_input, 검토 중 입력 변경은
    needs_input(inputs_changed)으로 최종화를 멈춘다. 다시 실행하면 그 요구사항을 1단계에서 다시
-   개발한다. 모든 요구사항의 최신 실행이 F에 대해 승인되었을 때만 passed(qa_verified)다.
+   개발한다. 모든 요구사항의 최신 실행이 F에 대해 승인되면, 완료 기록 직전에 추적 입력의 지문을
+   다시 계산한다. 입력을 읽을 수 없거나 F와 다르면 needs_input(inputs_changed)과 stale 상태를
+   기록하고, 일치하면 passed(qa_verified)로 완료한다.
    codex 흐름은 검토가 없으므로 최신 실행이 passed인지만 확인한다. 최신 실행이 승인 상태가
    아니면 그 실행의 status와 reason으로 중단한다.
 

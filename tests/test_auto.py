@@ -238,10 +238,46 @@ class AutoTests(unittest.TestCase):
 
         resumed = FakeAI(self)
         result = self.run_auto(resumed)
-        self.assertEqual(result["status"], "passed", result)
-        self.assertEqual([(r["id"], r["status"]) for r in result["requirements"][:2]],
-                         [("REQ-VALUE", "passed"), ("REQ-DOUBLE", "already_completed")])
-        self.assertEqual(resumed.contexts("review")[0]["previous_review"]["verdict"], "changes_requested")
+        self.assertEqual((result["status"], result["reason"]), ("needs_input", "red_not_observed"))
+        rejection = test_roles.review("changes_requested", path=APP.as_posix())
+        self.assertEqual(resumed.contexts("tests")[0]["review"], rejection)
+        self.assertEqual(resumed.contexts("review"), [])
+
+        interrupted = FakeAI(self)
+        with patch.object(interrupted, "claude", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.run_auto(interrupted)["reason"], "interrupted")
+        again = FakeAI(self)
+        self.assertEqual(self.run_auto(again)["reason"], "red_not_observed")
+        self.assertEqual(again.contexts("design")[0]["previous_review"], rejection)
+        self.assertEqual(again.contexts("tests")[0]["review"], rejection)
+
+        # A real Red allows the carried finding to reach implementation and a new review.
+        (self.root / APP).write_text(FIXED.replace("return 2", "return 1"), encoding="utf-8")
+        corrected = FakeAI(self, implementation=FIXED)
+        self.assertEqual(self.run_auto(corrected)["reason"], "qa_verified")
+        self.assertEqual(corrected.contexts("implement")[0]["review"], rejection)
+        self.assertEqual((self.root / APP).read_text(encoding="utf-8"), FIXED)
+
+    def test_inputs_changed_after_final_verification_with_reused_approvals(self):
+        from harness import auto
+        self.assertEqual(self.run_auto(FakeAI(self, implementation=FIXED),
+                                       brief_path=self.brief)["reason"], "qa_verified")
+        verify = auto.verification_cli
+        runs = []
+
+        def change_after_final(root, manifest, command):
+            result = verify(root, manifest, command)
+            runs.append(command)
+            if runs == ["run", "run"]:
+                (root / APP).write_text(BUGGY, encoding="utf-8")
+            return result
+
+        resumed = FakeAI(self)
+        with patch("harness.auto.verification_cli", side_effect=change_after_final):
+            result = self.run_auto(resumed)
+        self.assertEqual((result["status"], result["reason"]), ("needs_input", "inputs_changed"))
+        self.assertEqual(result["project_status"], "stale")
+        self.assertEqual(resumed.calls, [])
 
     def test_interruption_right_after_defect_registration_requires_approval(self):
         from harness import auto

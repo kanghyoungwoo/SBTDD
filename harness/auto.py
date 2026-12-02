@@ -6,9 +6,9 @@ import re
 import shutil
 import uuid
 
-from .agent import AgentError, current_state, guarded_invoke, run_agent, verification_cli, write_json
+from .agent import AgentError, current_state, guarded_invoke, latest_attempts, run_agent, verification_cli, write_json
 from .claude import invoke_claude
-from .core import (HarnessError, environment_python, execute_check, fields, is_output, is_text, load_manifest,
+from .core import (HarnessError, environment_python, execute_check, fields, fingerprint, is_output, is_text, load_manifest,
                    prepare_environment, require, setup_summary)
 from .guard import changed_paths, check_integrity, mark_integrity_violation, plain_path, tree_snapshot
 from .processes import interrupt_on_term
@@ -150,15 +150,6 @@ def init_draft(root):
         if record.get("status") == "ready":
             return root / record["draft"]
     raise HarnessError("auto continues only projects created by 'harness init'; no ready init record was found")
-
-
-def latest_attempts(root):
-    # Session IDs start with a UTC timestamp, so name order is start order; the last record wins.
-    latest = {}
-    for path in sorted((root / ".harness" / "agent-runs").glob("*/run.json")):
-        record = json.loads(path.read_text(encoding="utf-8"))
-        latest[record.get("requirement")] = record
-    return latest
 
 
 def approved(record, use_claude):
@@ -401,6 +392,16 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
             if not approved(attempt, use_claude) or use_claude and attempt.get("review_fingerprint") != fixed:
                 return finish(attempt["status"], attempt["reason"], requirement=requirement["id"],
                               verification_record=record, **details(attempt))
+        try:
+            current = fingerprint(root, manifest)
+        except (HarnessError, OSError) as error:
+            current = None
+            message = str(error)
+        else:
+            message = "Inputs changed after final verification."
+        if current != fixed:
+            report["project_status"] = "stale"
+            return finish("needs_input", "inputs_changed", verification_record=record, message=message)
         return finish("passed", "qa_verified", verification_record=record)
     except AgentError as error:
         return finish(error.status, error.reason, message=str(error), **error.details)
