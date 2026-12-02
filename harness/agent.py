@@ -333,8 +333,34 @@ def write_diff(root, manifest, original, directory):
     return changed, path.relative_to(root).as_posix()
 
 
+def save_inputs(root, manifest, folder):
+    for path in input_files(root, manifest):
+        target = folder / path.relative_to(root)
+        plain_path(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+    return folder.relative_to(root).as_posix()
+
+
+def reviewed_inputs(root, record):
+    # Approvals recorded before review_inputs existed diff from an empty tree, so the review sees every file.
+    if "review_inputs" not in record:
+        return {}
+    folder = root / record["review_inputs"]
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+def last_review(record):
+    reviews = [p["response"] for p in (record or {}).get("phases", [])
+               if p.get("phase") == "review" and p.get("status") == "completed"]
+    return reviews[-1] if reviews else None
+
+
 @interrupt_on_term
-def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=300, prepare=True):
+def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=300, prepare=True,
+              previous=None, final=None):
+    """previous is the requirement's latest agent record; its last review carries over into this run.
+    final is a passed full verification record: review it read-only against previous's approved inputs."""
     require("agent" in manifest, "harness.json needs agent.code_paths and agent.test_paths")
     require(type(max_attempts) is int and max_attempts > 0, "max-attempts must be a positive integer")
     require(type(timeout_seconds) is int and timeout_seconds > 0, "timeout-seconds must be a positive integer")
@@ -343,7 +369,7 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
     workflow = manifest["agent"].get("workflow", "codex")
     require(workflow in ("codex", "claude-codex"), "Unknown agent workflow")
     use_claude = workflow == "claude-codex"
-    design, review = None, None
+    design, review = None, last_review(previous)
     started = datetime.now(timezone.utc)
     session_id = started.strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
     directory = root / ".harness" / "agent-runs" / session_id
@@ -422,6 +448,8 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
                    "verification_record": f".harness/runs/{feedback['run_id']}.json"}
         if phase == "review":
             context["changed_files"], context["diff_path"] = write_diff(root, manifest, original, call_directory)
+            if final is not None:
+                context["diff_since"] = previous["record"]
         event = {"phase": phase, "provider": "claude", "attempt": attempt, "status": "running",
                  "fingerprint": expected, "run_id": feedback["run_id"]}
         report["phases"].append(event)
@@ -445,6 +473,7 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
             report["review_status"] = decision
             if decision == "approved":
                 report["review_fingerprint"] = expected
+                report["review_inputs"] = save_inputs(root, manifest, call_directory / "inputs")
         if decision == "needs_input":
             raise AgentError("agent_question", response["summary"], status="needs_input", question=response["question"])
         if decision == "changes_requested":
@@ -466,7 +495,12 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
                 return finish("needs_input", "environment_setup",
                               message="The environment setup failed; inspect environment.steps and its record.")
         verification_cli(root, manifest, "check")
-        baseline = verify("baseline")
+        if final is None:
+            baseline = verify("baseline")
+        else:
+            baseline = final
+            report["phases"].append({"phase": "final", "run_id": final["run_id"], "status": final["status"]})
+            report.update(verification_details(final))
         state = current_state(manifest, baseline)
         report["project_status"] = state["status"]
         if requirement is None:
@@ -491,6 +525,12 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
             return finish("needs_input", "verification_setup", message="Resolve test launch errors or timeouts first; see check_diagnostics and verification_record.")
         if use_claude:
             original = {p.relative_to(root).as_posix(): p.read_bytes() for p in input_files(root, manifest)}
+            if final is not None:
+                original = reviewed_inputs(root, previous)
+                review = call_claude("review", 0, baseline)
+                if review["verdict"] == "approved":
+                    return finish("passed", "verified_reviewed")
+                return finish("failed", "review_rejected")
             design = call_claude("design", 0, baseline)
             if target_passed:
                 review = call_claude("review", 0, baseline)

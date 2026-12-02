@@ -54,10 +54,11 @@ def verdict(check, kind, quote=""):
 class FakeAI:
     """Routes every Claude and Codex phase; QA and judge calls must only see the independent workspace."""
 
-    def __init__(self, test, qa=None, judge=None, implementation=BUGGY):
+    def __init__(self, test, qa=None, judge=None, implementation=BUGGY, review=None):
         self.test = test
         self.qa = qa or (lambda slot: GOOD[slot["requirement"]])
         self.judge = judge or (lambda failure: verdict(failure["check"], "implementation_defect", NEGATIVE_QUOTE))
+        self.review = review or (lambda context: test_roles.review())
         self.implementation = implementation
         self.calls = []
 
@@ -75,7 +76,7 @@ class FakeAI:
         if phase == "design":
             return test_roles.design()
         if phase == "review":
-            return test_roles.review()
+            return self.review(context)
         self.test.assertEqual((root / "BRIEF.md").read_text(encoding="utf-8"), BRIEF)
         self.test.assertEqual((root / APP).read_text(encoding="utf-8"), STUB)
         self.test.assertFalse((root / "tests").exists())
@@ -140,8 +141,10 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(result["project_status"], "passed")
         self.assertEqual((self.root / APP).read_text(encoding="utf-8"), FIXED)
         self.assertEqual(fake.phases("codex").count("spec_review"), 1)
-        self.assertEqual([(r["id"], r["status"]) for r in result["requirements"]],
-                         [("REQ-VALUE", "passed"), ("REQ-DOUBLE", "passed"), ("REQ-DOUBLE", "passed")])
+        # REQ-VALUE was approved before QA registration; the rollback approved REQ-DOUBLE at the final state.
+        self.assertEqual([(r["id"], r["cause"], r["status"]) for r in result["requirements"]],
+                         [("REQ-VALUE", "development", "passed"), ("REQ-DOUBLE", "development", "passed"),
+                          ("REQ-DOUBLE", "CHK-QA-002", "passed"), ("REQ-VALUE", "final_review", "passed")])
         self.assertEqual(self.verdicts(result), [("CHK-QA-002", "implementation_defect")])
         self.assertEqual(result["qa_rollbacks"], 1)
         judge = fake.contexts("qa_judge")[0]
@@ -200,6 +203,68 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(resumed.phases("claude")[0], "qa_judge")
         self.assertNotIn("qa", resumed.phases("claude"))
         self.assertEqual((self.root / APP).read_text(encoding="utf-8"), FIXED)
+
+    def test_qa_registration_needs_only_final_review_and_same_rerun_calls_no_model(self):
+        fake = FakeAI(self, implementation=FIXED)
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("passed", "qa_verified"), result)
+        self.assertEqual([(r["id"], r["cause"]) for r in result["requirements"]][2:],
+                         [("REQ-VALUE", "final_review"), ("REQ-DOUBLE", "final_review")])
+        first_qa = next(i for i, (_, phase, _) in enumerate(fake.calls) if phase == "qa")
+        self.assertEqual([phase for _, phase, _ in fake.calls[first_qa:]], ["qa", "review", "review"])
+        for context in fake.contexts("review")[-2:]:
+            self.assertIn(".harness/agent-runs/", context["diff_since"])
+            self.assertEqual(context["previous_review"]["verdict"], "approved")
+            self.assertIn("harness.json", context["changed_files"])
+            self.assertIn("qa/test_qa_001.py", context["changed_files"])
+            self.assertNotIn(APP.as_posix(), context["changed_files"])
+
+        rerun = FakeAI(self)
+        again = self.run_auto(rerun)
+        self.assertEqual((again["status"], again["reason"]), ("passed", "qa_verified"), again)
+        self.assertEqual(rerun.calls, [])
+        self.assertEqual([r["status"] for r in again["requirements"]], ["already_completed"] * 2)
+
+    def test_rejected_latest_review_with_green_tests_is_not_completed(self):
+        def review(context):
+            if "diff_since" in context and context["requirement"]["id"] == "REQ-VALUE":
+                return test_roles.review("changes_requested", path=APP.as_posix())
+            return test_roles.review()
+
+        result = self.run_auto(FakeAI(self, implementation=FIXED, review=review), brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("failed", "review_rejected"), result)
+        self.assertEqual(result["requirement"], "REQ-VALUE")
+        self.assertEqual(result["project_status"], "passed")
+
+        resumed = FakeAI(self)
+        result = self.run_auto(resumed)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual([(r["id"], r["status"]) for r in result["requirements"][:2]],
+                         [("REQ-VALUE", "passed"), ("REQ-DOUBLE", "already_completed")])
+        self.assertEqual(resumed.contexts("review")[0]["previous_review"]["verdict"], "changes_requested")
+
+    def test_interruption_right_after_defect_registration_requires_approval(self):
+        from harness import auto
+        develop = auto.run_agent
+
+        def interrupted(root, manifest, *args, **kwargs):
+            if any(check["id"] == "CHK-QA-002" for check in manifest["checks"]):
+                raise KeyboardInterrupt
+            return develop(root, manifest, *args, **kwargs)
+
+        with patch("harness.auto.run_agent", side_effect=interrupted):
+            result = self.run_auto(FakeAI(self), brief_path=self.brief)
+        self.assertEqual(result["reason"], "interrupted")
+        self.assertIn("CHK-QA-002", self.qa_checks())
+        (self.root / APP).write_text(FIXED, encoding="utf-8")  # fixed outside the harness
+
+        resumed = FakeAI(self)
+        result = self.run_auto(resumed)
+        self.assertEqual((result["status"], result["reason"]), ("passed", "qa_verified"), result)
+        self.assertEqual(resumed.phases("codex"), [])
+        self.assertEqual([(r["id"], r["cause"]) for r in result["requirements"]][2:],
+                         [("REQ-VALUE", "final_review"), ("REQ-DOUBLE", "final_review")])
+        self.assertIn(APP.as_posix(), resumed.contexts("review")[1]["changed_files"])
 
     def test_judgment_must_quote_the_brief(self):
         fake = FakeAI(self, judge=lambda failure: verdict(failure["check"], "implementation_defect", "음수는 거부한다"))

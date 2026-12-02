@@ -152,10 +152,18 @@ def init_draft(root):
     raise HarnessError("auto continues only projects created by 'harness init'; no ready init record was found")
 
 
-def completed_requirements(root):
-    records = (json.loads(path.read_text(encoding="utf-8"))
-               for path in (root / ".harness" / "agent-runs").glob("*/run.json"))
-    return {record.get("requirement") for record in records if record.get("status") == "passed"}
+def latest_attempts(root):
+    # Session IDs start with a UTC timestamp, so name order is start order; the last record wins.
+    latest = {}
+    for path in sorted((root / ".harness" / "agent-runs").glob("*/run.json")):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        latest[record.get("requirement")] = record
+    return latest
+
+
+def approved(record, use_claude):
+    return (record is not None and record.get("status") == "passed"
+            and (not use_claude or record.get("review_status") == "approved"))
 
 
 def details(result):
@@ -189,8 +197,9 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         save()
         return report
 
-    def develop(requirement, cause):
-        result = run_agent(root, load_manifest(root), requirement, max_attempts, timeout_seconds, prepare=False)
+    def develop(requirement, cause, previous=None, final=None):
+        result = run_agent(root, load_manifest(root), requirement, max_attempts, timeout_seconds, prepare=False,
+                           previous=previous, final=final)
         report["requirements"].append({"id": requirement, "cause": cause, "status": result["status"],
                                        "reason": result["reason"], "record": result["record"]})
         report["project_status"] = result["project_status"]
@@ -255,14 +264,16 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                 return finish("needs_input", "environment_setup",
                               message="The environment setup failed; inspect environment.steps and its record.")
         python = environment_python(root, manifest)
+        use_claude = manifest["agent"].get("workflow", "codex") == "claude-codex"
         state = current_state(manifest, verification_cli(root, manifest, "run"))
-        completed = completed_requirements(root)
+        latest = latest_attempts(root)
         for requirement, status in zip(requirements, state["requirements"]):
-            if status["status"] == "passed" and requirement["id"] in completed:
+            # A stale approval needs only a review, which waits for the final fingerprint below.
+            if status["status"] == "passed" and approved(latest.get(requirement["id"]), use_claude):
                 report["requirements"].append({"id": requirement["id"], "cause": "development",
                                                "status": "already_completed"})
                 continue
-            result = develop(requirement["id"], "development")
+            result = develop(requirement["id"], "development", latest.get(requirement["id"]))
             if result["status"] != "passed":
                 return finish(result["status"], result["reason"], requirement=requirement["id"], **details(result))
 
@@ -380,6 +391,16 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         if report["project_status"] != "passed":
             return finish("failed", "final_verification", verification_record=record,
                           message="The final verification did not pass; inspect the verification record.")
+        # Review writes only .harness, so every requirement is approved against the same fingerprint.
+        fixed = final["fingerprint_after"]
+        latest = latest_attempts(root)
+        for requirement in requirements:
+            attempt = latest.get(requirement["id"])
+            if use_claude and approved(attempt, True) and attempt.get("review_fingerprint") != fixed:
+                attempt = develop(requirement["id"], "final_review", attempt, final)
+            if not approved(attempt, use_claude) or use_claude and attempt.get("review_fingerprint") != fixed:
+                return finish(attempt["status"], attempt["reason"], requirement=requirement["id"],
+                              verification_record=record, **details(attempt))
         return finish("passed", "qa_verified", verification_record=record)
     except AgentError as error:
         return finish(error.status, error.reason, message=str(error), **error.details)

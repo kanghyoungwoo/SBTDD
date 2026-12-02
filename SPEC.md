@@ -216,7 +216,8 @@ inputs 밖의 파일까지 보장하는 보안 격리 수단이 아니며 Codex�
 `.harness/agent-runs/<session-id>/run.json`에 단계, 검증 실행 ID, 시도 횟수,
 선택 요구사항, 전체 프로젝트 상태와 중단 이유를 저장한다. AI 호출마다 prompt,
 JSON 응답, 표준 출력·오류를 같은 세션 폴더에 저장한다.
-workflow, 단계별 provider, review_status를 기록하고 승인 시 review_fingerprint를 저장한다.
+workflow, 단계별 provider, review_status를 기록하고 승인 시 review_fingerprint와 그 시점 추적
+입력의 사본 경로(review_inputs)를 저장한다. 사본은 이후 최종 검토 diff의 기준점이다.
 Claude 호출 전후의 추적 입력은 검증 기록의 fingerprint_after와 같아야 한다.
 검토 중 입력 변경은 승인을 무효화한다. 설계·검토에서 추적 파일을 수정하면 중단한다.
 검토에는 전체 검사 결과와 기준 실행 이후 변경 diff를 제공한다. 설계와 검토는 새 세션이다.
@@ -289,8 +290,12 @@ python -m harness --root PROJECT auto [--brief FILE] [--max-attempts 3] [--timeo
 BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
 
 1. 개발: 전체 검사를 한 번 실행한 뒤 계약 순서대로 요구사항마다 agent를 명시적으로 실행한다.
-   현재 통과하고 이전 agent 실행이 passed인 요구사항은 건너뛴다. agent가 passed가 아니면
-   그 결과로 중단한다.
+   요구사항의 최신 agent 실행(세션 ID 순 마지막 기록)이 승인 상태이고 현재 통과하면 개발을
+   건너뛴다. 승인 상태는 status가 passed이고, claude-codex 흐름이면 review_status도 approved인
+   것이다. 과거 승인은 최신 실행을 대신하지 않는다. 최신 실행이 거절·중단·실행 중이거나 기록이
+   없으면 다시 개발하고, 최신 실행의 마지막 검토 응답을 previous_review로 이어받는다. 지문이
+   달라진 승인은 여기서 검토하지 않고 6단계에서 검토한다. agent가 passed가 아니면 그 결과로
+   중단한다.
 2. 독립 QA: QA 검사가 없는 요구사항마다 Claude가 `qa/test_qa_NNN.py` 모듈 하나를 JSON으로
    반환하고 하네스가 저장한다. Claude의 작업 폴더에는 BRIEF.md, SPEC.md와 init 초안의 src
    stub만 둔다. 하네스는 각 모듈을 `CHK-QA-NNN` 명령으로 실행하고, 실행 중 프로젝트 파일이
@@ -308,13 +313,23 @@ BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
      전달한다. 같은 검사가 한 실행에서 두 번 qa_error면 needs_input(qa_rejected)이다.
    - implementation_defect: 검사를 계약에 등록한 뒤 해당 요구사항의 agent를 다시 실행한다.
      롤백 라운드는 --max-attempts까지이며 넘으면 failed(qa_rollback_limit)다.
-5. 모든 요구사항에 QA 검사가 등록되면 전체 검사를 실행해 passed면 passed(qa_verified),
-   아니면 failed(final_verification)다.
+5. 모든 요구사항에 QA 검사가 등록되면 전체 검사를 실행한다. passed가 아니면
+   failed(final_verification)다. passed면 그 검사 기록의 fingerprint_after를 최종 지문 F로 정한다.
+6. 승인 확정: claude-codex 흐름에서 요구사항마다 최신 agent 실행을 확인한다. 승인 상태이고
+   review_fingerprint가 F면 그대로 쓴다. 승인 상태이지만 지문만 다르면 F의 검사 기록을 근거로
+   읽기 전용 최종 검토를 새 agent 기록으로 실행한다. 이 검토는 설계·구현 없이 직전 검토 응답,
+   직전 승인 사본 이후의 diff, F의 검사 기록을 받는다. 검토 기록은 `.harness/`에만 쓰므로 F는
+   바뀌지 않는다. 수정 요청은 failed(review_rejected), 질문은 needs_input, 검토 중 입력 변경은
+   needs_input(inputs_changed)으로 최종화를 멈춘다. 다시 실행하면 그 요구사항을 1단계에서 다시
+   개발한다. 모든 요구사항의 최신 실행이 F에 대해 승인되었을 때만 passed(qa_verified)다.
+   codex 흐름은 검토가 없으므로 최신 실행이 passed인지만 확인한다. 최신 실행이 승인 상태가
+   아니면 그 실행의 status와 reason으로 중단한다.
 
 `.harness/auto-runs/<session-id>/run.json`에 init 기록, 요구사항별 agent 기록, QA 라운드별
 작성·실행 결과·등록·판정·폐기와 롤백 횟수를 저장한다. 라운드 폴더에는 QA와 판정의 작업 폴더,
 AI 호출 자료, QA 실행 결과를 둔다. 다시 실행하면 현재 파일에서 재검증하고, 등록되지 않은
-QA 모듈부터 다시 판정한다. qa_error 횟수는 실행마다 새로 센다. 작업 폴더 제한은 입력 파일을
+QA 모듈부터 다시 판정한다. 입력이 같고 모든 최신 승인이 유효하면 모델을 호출하지 않고
+qa_verified로 끝난다. qa_error 횟수는 실행마다 새로 센다. 작업 폴더 제한은 입력 파일을
 고르는 방식이며 OS 격리가 아니다.
 
 ## 검증 기준과 다음 단계
