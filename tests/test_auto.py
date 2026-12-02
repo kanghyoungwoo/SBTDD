@@ -291,6 +291,21 @@ class AutoTests(unittest.TestCase):
         self.assertEqual((self.root / "qa" / "test_qa_001.py").read_text(encoding="utf-8"), WRONG_VALUE)
         self.assertEqual((self.root / "qa" / "test_qa_002.py").read_text(encoding="utf-8"), GOOD["REQ-DOUBLE"])
 
+    def test_cut_short_writer_request_is_no_owner_evidence(self):
+        cuts = {"before Context": lambda text: text[:text.index("\nContext:\n")],
+                "inside the JSON": lambda text: text[:text.index("\nContext:\n") + 20]}
+        for name, cut in cuts.items():
+            with self.subTest(cut=name):
+                self.setUp()
+                for prompt in self.legacy_pending_qa().glob("qa-*/writer/prompt.txt"):
+                    prompt.write_text(cut(prompt.read_text(encoding="utf-8")), encoding="utf-8")
+                resumed = FakeAI(self)
+                result = self.run_auto(resumed)
+                self.assertEqual((result["status"], result["reason"]), ("needs_input", "qa_owner_unknown"), result)
+                self.assertEqual(result["qa_files"], ["qa/test_qa_001.py", "qa/test_qa_002.py"])
+                self.assertEqual(resumed.phases("claude"), [])
+                self.assertEqual((self.root / "qa" / "test_qa_001.py").read_text(encoding="utf-8"), WRONG_VALUE)
+
     def test_check_named_like_qa_does_not_stand_in_for_independent_qa(self):
         self.assertEqual(self.run_auto(FakeAI(self, implementation=FIXED), brief_path=self.brief)["reason"],
                          "qa_verified")

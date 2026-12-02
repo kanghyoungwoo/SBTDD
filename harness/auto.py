@@ -198,6 +198,17 @@ def qa_covered(manifest):
     return {requirement_of[s] for check in manifest["checks"] if check["kind"] == "qa" for s in check["scenarios"]}
 
 
+def writer_slots(prompt):
+    """The slots a QA writer request named. A request cut short (no Context section, or JSON that does not
+    parse) proves no owner, so it gives none and the other records decide."""
+    _, separator, context = prompt.read_text(encoding="utf-8").partition("\nContext:\n")
+    try:
+        context = json.loads(context) if separator else {}
+    except ValueError:
+        return []
+    return context.get("slots", []) if isinstance(context, dict) else []
+
+
 def written_owners(root):
     """requirement -> QA number written for it, from every auto record: the slots named in each QA writer
     request (records from before qa_slots) and the qa_slots record itself. Later records win."""
@@ -205,8 +216,7 @@ def written_owners(root):
     for record in sorted((root / ".harness" / "auto-runs").glob("*/run.json")):
         prompts = sorted(record.parent.glob("qa-*/writer/prompt.txt"), key=lambda p: int(p.parent.parent.name[3:]))
         for prompt in prompts:
-            context = json.loads(prompt.read_text(encoding="utf-8").split("\nContext:\n", 1)[1])
-            for slot in context.get("slots", []):
+            for slot in writer_slots(prompt):
                 match = QA_FILE.fullmatch(slot["path"].rsplit("/", 1)[-1])
                 if match:
                     owners[slot["requirement"]] = int(match.group(1))
