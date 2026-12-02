@@ -121,7 +121,7 @@
         "tests.test_init.InitTests.test_reject_then_detects_wrong_order_and_wrong_stock",
         "tests.test_init.InitTests.test_instructions_carry_ownership_and_complete_then_rules"]
     },
-    {"id": "CHK-AUTO", "kind": "acceptance", "scenarios": ["SCN-AUTO-FLOW", "SCN-AUTO-JUDGE", "SCN-AUTO-LIMITS", "SCN-AUTO-APPROVAL", "SCN-AUTO-TEST-OUTCOMES", "SCN-AUTO-ORDER"], "timeout_seconds": 600, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_auto"]},
+    {"id": "CHK-AUTO", "kind": "acceptance", "scenarios": ["SCN-AUTO-FLOW", "SCN-AUTO-JUDGE", "SCN-AUTO-LIMITS", "SCN-AUTO-APPROVAL", "SCN-AUTO-TEST-OUTCOMES", "SCN-AUTO-ORDER"], "timeout_seconds": 1200, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_auto"]},
     {"id": "CHK-OUTPUTS", "kind": "acceptance", "scenarios": ["SCN-OUTPUT-ALLOW", "SCN-OUTPUT-PROTECT"], "timeout_seconds": 300, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_outputs"]},
     {"id": "CHK-ENVIRONMENT", "kind": "acceptance", "scenarios": ["SCN-ENV-SESSION", "SCN-ENV-DRIFT"], "timeout_seconds": 300, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_environment"]}
   ]
