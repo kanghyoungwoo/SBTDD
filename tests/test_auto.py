@@ -354,6 +354,62 @@ class AutoTests(unittest.TestCase):
         self.assertEqual((result["qa_defects"], result["qa_rollbacks"]), ([], 0))
         self.assertEqual(module.read_text(encoding="utf-8"), edited)
 
+    def test_qa_error_module_changed_while_judged_is_kept_in_place(self):
+        module = self.root / "qa" / "test_qa_001.py"
+        edited = WRONG_VALUE + "# saved by the user while the judge was reading\n"
+
+        def judge(failure):
+            module.write_text(edited, encoding="utf-8")
+            return verdict(failure["check"], "qa_error", VALUE_QUOTE)
+
+        fake = FakeAI(self, implementation=FIXED, judge=judge,
+                      qa=lambda slot: WRONG_VALUE if slot["requirement"] == "REQ-VALUE" and "previous" not in slot
+                      else GOOD[slot["requirement"]])
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("needs_input", "inputs_changed"), result)
+        self.assertEqual(result["changed_files"], ["qa/test_qa_001.py"])
+        self.assertEqual(module.read_text(encoding="utf-8"), edited)
+        self.assertEqual(result["qa_rounds"][0]["discarded"], [])
+        self.assertEqual(len(fake.contexts("qa")), 1)
+        self.assertNotIn("CHK-QA-001", self.qa_checks())
+
+    def test_mixed_round_discards_nothing_when_a_judged_module_changed(self):
+        value_module, double_module = (self.root / "qa" / f"test_qa_{index:03}.py" for index in (1, 2))
+        edited = GOOD["REQ-DOUBLE"] + "# saved by the user while the judge was reading\n"
+
+        def judge(failure):
+            if failure["check"] == "CHK-QA-001":
+                return verdict("CHK-QA-001", "qa_error", VALUE_QUOTE)
+            double_module.write_text(edited, encoding="utf-8")
+            return verdict("CHK-QA-002", "implementation_defect", NEGATIVE_QUOTE)
+
+        fake = FakeAI(self, judge=judge,
+                      qa=lambda slot: WRONG_VALUE if slot["requirement"] == "REQ-VALUE" else GOOD[slot["requirement"]])
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("needs_input", "inputs_changed"), result)
+        self.assertEqual(result["changed_files"], ["qa/test_qa_002.py"])
+        self.assertEqual(self.verdicts(result), [("CHK-QA-001", "qa_error"), ("CHK-QA-002", "implementation_defect")])
+        self.assertEqual(result["qa_rounds"][0]["discarded"], [])
+        self.assertEqual(value_module.read_text(encoding="utf-8"), WRONG_VALUE)
+        self.assertEqual(double_module.read_text(encoding="utf-8"), edited)
+        self.assertEqual((result["qa_defects"], result["qa_rollbacks"]), ([], 0))
+
+    def test_harness_rejected_module_changed_during_judgment_is_kept(self):
+        skipped = self.root / "qa" / "test_qa_001.py"
+
+        def judge(failure):
+            skipped.write_text(GOOD["REQ-VALUE"], encoding="utf-8")  # the user fixes the skipped module meanwhile
+            return verdict(failure["check"], "implementation_defect", NEGATIVE_QUOTE)
+
+        fake = FakeAI(self, judge=judge,
+                      qa=lambda slot: SKIPPED if slot["requirement"] == "REQ-VALUE" else GOOD[slot["requirement"]])
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("needs_input", "inputs_changed"), result)
+        self.assertEqual(result["changed_files"], ["qa/test_qa_001.py"])
+        self.assertEqual(skipped.read_text(encoding="utf-8"), GOOD["REQ-VALUE"])
+        self.assertEqual(result["qa_rounds"][0]["discarded"], [])
+        self.assertEqual((result["qa_defects"], result["qa_rollbacks"]), ([], 0))
+
     def test_interruption_right_after_defect_registration_requires_approval(self):
         self.interrupt_after_defect_registration(FakeAI(self))
         (self.root / APP).write_text(FIXED, encoding="utf-8")  # fixed outside the harness

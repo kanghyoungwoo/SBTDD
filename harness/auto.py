@@ -342,7 +342,8 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                 entry["written"] = [slot(r)[0] for r in missing]
             before = tree_snapshot(root)
             results = {r["id"]: execute_check(root, qa_check(manifest, r), python) for r in pending}
-            changed = changed_paths(before, tree_snapshot(root))
+            ran = tree_snapshot(root)  # the module versions every verdict in this round covers
+            changed = changed_paths(before, ran)
             write_json(folder / "results.json", list(results.values()))
             evidence = [name for name in changed if name.split("/")[0] == ".harness"]
             if evidence:
@@ -367,12 +368,10 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                                      "reason": integrity_reason(results[r["id"]])}
                         for r in failed if results[r["id"]]["reason"] == "test_integrity"}
             judged = [r for r in failed if slot(r)[0] not in verdicts]
-            judged_sha256 = {}  # the copies the judge reads; its call cannot change them
             if judged:
                 (view / "qa").mkdir()
                 for requirement in judged:
                     shutil.copyfile(root / slot(requirement)[1], view / slot(requirement)[1])
-                    judged_sha256[slot(requirement)[0]] = digest(view / slot(requirement)[1])
                 failures = [{"check": slot(r)[0], "requirement": r["id"], "description": r["description"],
                              "test": slot(r)[1], **{key: results[r["id"]][key] for key in ("exit_code", "reason")},
                              "stdout": results[r["id"]]["stdout"][-12000:], "stderr": results[r["id"]]["stderr"][-12000:]}
@@ -389,6 +388,13 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                 verdicts.update(judged_verdicts)
             entry["verdicts"] = [verdicts[slot(r)[0]] for r in failed]
             save()
+            # Every verdict covers its module as it ran, and the judge reads copies of that version. A module saved
+            # since was never judged as it is now, so the round stops before any module is discarded or registered.
+            modules = {slot(r)[1] for r in failed}
+            changed = [name for name in changed_paths(ran, tree_snapshot(root)) if name in modules]
+            if changed:
+                raise AgentError("inputs_changed", "QA modules changed after they ran for judgment; rerun to judge "
+                                 "the current modules.", status="needs_input", changed_files=changed)
             if judged and any(verdict["verdict"] == "needs_input" for verdict in judgment["verdicts"]):
                 return finish("needs_input", "qa_question", question=judgment["question"], message=judgment["summary"])
 
@@ -418,17 +424,12 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                 if report["qa_rollbacks"] == max_attempts:
                     return finish("failed", "qa_rollback_limit",
                                   message=f"QA still found implementation defects after {max_attempts} rollbacks.")
-                # The judgment covers the copy the judge read; a module saved meanwhile was never judged.
-                changed = [slot(r)[1] for r in defects if not same_file(root / slot(r)[1], judged_sha256[slot(r)[0]])]
-                if changed:
-                    raise AgentError("inputs_changed", "QA modules changed after the judge read them; rerun to judge "
-                                     "the current modules.", status="needs_input", changed_files=changed)
                 report["qa_rollbacks"] += 1
                 # Saved before registration, so a rerun can restore the judgment after an interruption.
                 recorded = datetime.now(timezone.utc).isoformat()
                 report["qa_defects"].extend({"check": slot(r)[0], "requirement": r["id"], "test": slot(r)[1],
                                              "definition": qa_check(manifest, r),
-                                             "module_sha256": judged_sha256[slot(r)[0]], "recorded_at": recorded}
+                                             "module_sha256": ran[slot(r)[1]], "recorded_at": recorded}
                                             for r in defects)
                 save()
                 register(defects)

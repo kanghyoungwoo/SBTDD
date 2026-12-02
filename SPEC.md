@@ -338,15 +338,19 @@ BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
    reason)이며 실패 검사마다 verdict가 정확히 하나다. 판정 근거는 SPEC이 아니라 brief이고,
    implementation_defect와 qa_error의 brief_quote는 공백을 무시하고 BRIEF.md에 있어야 한다.
    어긋나면 invalid_response다. Codex는 판정하지 않는다.
+   각 판정이 다루는 모듈 버전은 하네스가 실행한 버전이고, 판정자는 그 버전을 작업 폴더에 복사해
+   읽는다. 판정 응답을 받은 직후, 모듈을 폐기하거나 결함을 등록하기 전에 그 라운드에서 실패한
+   모든 모듈(하네스가 test_integrity로 처리한 모듈 포함)을 이 버전과 대조한다. 하나라도
+   다르면(판정을 기다리는 동안 저장한 경우 등) 그 라운드의 verdicts만 기록한다. 어떤 모듈도
+   폐기·등록·롤백하지 않고 changed_files와 함께 needs_input(inputs_changed)으로 멈추며, 이
+   대조는 질문(qa_question)보다 먼저 한다. 편집본은 원래 경로에 남고, 다시 실행하면 현재 모듈을
+   새로 실행하고 판정한다.
    - needs_input: 질문과 함께 needs_input(qa_question)으로 중단한다.
    - qa_error: 모듈을 `discarded/`에 보존하고 삭제한 뒤, 이전 내용과 판정을 다음 QA 작성에
      전달한다. 같은 검사가 한 실행에서 두 번 qa_error면 needs_input(qa_rejected)이다.
-   - implementation_defect: 판정자는 작업 폴더에 복사한 모듈을 읽는다. 등록 직전에 프로젝트의
-     모듈이 그 사본과 다르면(판정을 기다리는 동안 저장한 경우 등) 판정을 기록하거나 등록·롤백하지
-     않고, changed_files와 함께 needs_input(inputs_changed)으로 멈춘다. 다시 실행하면 현재 모듈을
-     새로 판정한다. 같으면 판정을 run.json의 qa_defects(check/requirement/test/definition/
+   - implementation_defect: 판정을 run.json의 qa_defects(check/requirement/test/definition/
      module_sha256/recorded_at)에 먼저 저장한다. definition은 등록할 QA 검사 정의 전체(runner,
-     command, 시나리오 등)이고, module_sha256은 판정자가 읽은 사본의 해시다. 그다음 검사를 계약에
+     command, 시나리오 등)이고, module_sha256은 판정이 다룬 모듈 버전의 해시다. 그다음 검사를 계약에
      등록하고 해당 요구사항의 agent를 다시 실행한다. 롤백 라운드는 --max-attempts까지이며 넘으면
      failed(qa_rollback_limit)다.
      재실행 시 1단계에서 개발하는 요구사항에는, 이전 auto 실행이 저장한 결함 판정 가운데 다음
