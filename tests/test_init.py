@@ -46,6 +46,74 @@ def spec_review(verdict="approved", question=""):
                          if verdict == "changes_requested" else [])}
 
 
+ORDER_BRIEF = ("주문 도메인은 주문의 확정 여부를 관리한다. 재고 도메인은 가용 재고 관리와 예약 가능 여부 판단을 맡는다. "
+               "미확정 주문의 수량이 3개이고 가용 재고가 5개이면 주문을 확정하고 가용 재고는 2개가 된다. "
+               "가용 재고가 2개이면 요청을 거절하고, 주문은 미확정으로 남고, 가용 재고는 2개 그대로다.")
+REJECT_THEN = "요청을 거절하고, 주문은 미확정으로 남고, 가용 재고는 2개 그대로다"
+
+
+def order_specification(revised=True):
+    """The order/stock draft: the first one gives the stock rule to the order domain and ends the
+    rejection at 'rejected'; the revision follows the brief's ownership and keeps every result."""
+    stock = {"id": "DOM-STOCK", "code_paths": ["src/stock"],
+             "description": "가용 재고를 소유하고 예약 가능 여부를 판단한다. 공개 API: Stock.reserve(quantity), Stock.available"}
+    order = {"id": "DOM-ORDER", "code_paths": ["src/order"],
+             "description": ("주문의 확정 여부를 소유한다. 확정할 때 재고 도메인의 Stock.reserve(quantity)를 호출한다."
+                             if revised else "주문을 확정하고 재고 수량을 직접 차감하며 예약 가능 여부를 스스로 판단한다.")}
+    return {
+        "outcome": "continue", "summary": "Order confirmation with stock reservation", "question": "",
+        "title": "Order project",
+        "design": ("src.order.api.confirm(order, stock)는 stock.reserve(order.quantity)의 결과로 확정 여부를 정한다. "
+                   "재고 판단과 차감은 src.stock.api.Stock이 맡는다." if revised else
+                   "src.order.api.confirm(order, stock)가 stock.available을 직접 비교하고 차감한다."),
+        "domains": [order, stock] if revised else [order],
+        "requirements": [
+            {"id": "REQ-ORDER-CONFIRM", "domain": "DOM-ORDER", "description": "미확정 주문을 재고 예약 결과에 따라 확정한다",
+             **({"depends_on": ["REQ-STOCK-RESERVE"]} if revised else {})},
+            {"id": "REQ-STOCK-RESERVE", "domain": "DOM-STOCK" if revised else "DOM-ORDER",
+             "description": "가용 재고가 충분할 때만 수량을 예약해 차감한다"}],
+        "scenarios": [
+            {"id": "SCN-CONFIRM", "requirement": "REQ-ORDER-CONFIRM", "given": "수량 3인 미확정 주문과 가용 재고 5개가 있다",
+             "when": "주문 확정을 요청한다", "then": "주문이 확정되고 가용 재고는 2개가 된다"},
+            {"id": "SCN-REJECT", "requirement": "REQ-ORDER-CONFIRM", "given": "수량 3인 미확정 주문과 가용 재고 2개가 있다",
+             "when": "주문 확정을 요청한다", "then": REJECT_THEN if revised else "예약을 거절한다"},
+            {"id": "SCN-RESERVE", "requirement": "REQ-STOCK-RESERVE", "given": "가용 재고가 5개다",
+             "when": "3개 예약을 요청한다", "then": "예약이 승인되고 가용 재고는 2개가 된다"}],
+    }
+
+
+ORDER_FINDINGS = [
+    {"target": "REQ-STOCK-RESERVE", "issue": "brief는 예약 가능 여부 판단과 가용 재고 관리를 재고 도메인에 주었는데 "
+                                          "초안은 주문 도메인이 재고를 직접 차감하고 판단한다",
+     "change": "REQ-STOCK-RESERVE를 재고 도메인에 두고 주문은 재고의 공개 예약 API를 호출하게 한다"},
+    {"target": "SCN-REJECT", "issue": "거절만 확인하고 brief가 요구한 주문 미확정과 가용 재고 2개 유지를 누락했다",
+     "change": "같은 거절 경로의 Then에 주문 미확정과 가용 재고 2개 유지를 명시한다"}]
+
+STOCK_API = ("class Stock:\n    def __init__(self, available):\n        self.available = available\n\n"
+             "    def reserve(self, quantity):\n        raise NotImplementedError\n")
+ORDER_API = ("class Order:\n    def __init__(self, quantity):\n        self.quantity = quantity\n        self.confirmed = False\n\n\n"
+             "def confirm(order, stock):\n    raise NotImplementedError\n")
+# The scenario test a scaffold writes for SCN-REJECT: the same request, then every result in its Then.
+REJECT_TEST = ("import unittest\nfrom src.order.api import Order, confirm\nfrom src.stock.api import Stock\n\n\n"
+               "class RejectTests(unittest.TestCase):\n    def test_rejection_keeps_order_and_stock(self):\n"
+               "        stock, order = Stock(2), Order(3)\n        result = confirm(order, stock)\n"
+               "        self.assertEqual((result, order.confirmed, stock.available), ('rejected', False, 2))\n")
+
+
+def order_scaffold(root, context, directory, timeout):
+    for package, source in (("order", ORDER_API), ("stock", STOCK_API)):
+        (root / "src" / package / "api.py").write_text(source, encoding="utf-8")
+    calls = {1: "confirm(Order(3), Stock(5))", 3: "Stock(5).reserve(3)"}
+    for index in (1, 3):
+        (root / "tests" / f"test_scenario_{index:03}.py").write_text(
+            "import unittest\nfrom src.order.api import Order, confirm\nfrom src.stock.api import Stock\n\n\n"
+            f"class ScenarioTests(unittest.TestCase):\n    def test_scenario(self):\n"
+            f"        self.assertTrue({calls[index]})\n", encoding="utf-8")
+    (root / "tests" / "test_scenario_002.py").write_text(REJECT_TEST, encoding="utf-8")
+    return {"outcome": "continue", "summary": "Order and stock stubs", "question": "",
+            "red_check_ids": ["CHK-001", "CHK-002", "CHK-003"]}
+
+
 class InitTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -277,6 +345,94 @@ class InitTests(unittest.TestCase):
         self.assertEqual(len(drafts), 2)
         self.assertIn("REQ-VALUE", drafts[0])
         self.assertEqual(codex.call_args.args[1]["phase"], "scaffold")
+
+    def test_order_stock_findings_reach_the_rewrite_and_the_published_spec(self):
+        self.brief.write_text(ORDER_BRIEF, encoding="utf-8")
+        drafts = iter([order_specification(revised=False), order_specification()])
+        reviews = iter([dict(spec_review("changes_requested"), findings=ORDER_FINDINGS), spec_review()])
+        codex_phases = []
+
+        def reviewer(root, context, *args):
+            codex_phases.append(context["phase"])
+            self.assertEqual(context["brief"], ORDER_BRIEF)
+            return next(reviews)
+
+        def build(root, context, *args):
+            codex_phases.append(context["phase"])
+            return order_scaffold(root, context, *args)
+
+        result, claude, _ = self.run_with(claude=lambda *args: next(drafts), reviewer=reviewer, codex=build)
+        self.assertEqual(result["status"], "ready", result)
+        self.assertEqual(codex_phases, ["spec_review", "spec_review", "scaffold"])
+        rewrite = claude.call_args_list[1].args[1]
+        self.assertEqual(rewrite["brief"], ORDER_BRIEF)
+        self.assertEqual(rewrite["review"]["findings"], ORDER_FINDINGS)
+        self.assertEqual(rewrite["previous_spec"], order_specification(revised=False))
+        manifest = load_manifest(self.root)
+        self.assertEqual({r["id"]: r["domain"] for r in manifest["requirements"]},
+                         {"REQ-ORDER-CONFIRM": "DOM-ORDER", "REQ-STOCK-RESERVE": "DOM-STOCK"})
+        self.assertEqual(next(s for s in manifest["scenarios"] if s["id"] == "SCN-REJECT")["then"], REJECT_THEN)
+        published = (self.root / "SPEC.md").read_text(encoding="utf-8")
+        self.assertIn("### REQ-STOCK-RESERVE → DOM-STOCK", published)
+        self.assertIn(f"- Then: {REJECT_THEN}", published)
+
+    def test_reject_then_detects_wrong_order_and_wrong_stock(self):
+        stock = ("class Stock:\n    def __init__(self, available):\n        self.available = available\n\n"
+                 "    def reserve(self, quantity):\n{body}")
+        order = ("class Order:\n    def __init__(self, quantity):\n        self.quantity = quantity\n"
+                 "        self.confirmed = False\n\n\ndef confirm(order, stock):\n{body}")
+        enough = "        if quantity > self.available:\n            return False\n"
+        implementations = {
+            "correct": (enough + "        self.available -= quantity\n        return True\n",
+                        "    if not stock.reserve(order.quantity):\n        return 'rejected'\n"
+                        "    order.confirmed = True\n    return 'confirmed'\n"),
+            "confirms the order": (enough + "        self.available -= quantity\n        return True\n",
+                                   "    order.confirmed = True\n"
+                                   "    return 'confirmed' if stock.reserve(order.quantity) else 'rejected'\n"),
+            "deducts the stock": ("        ok = quantity <= self.available\n        self.available -= quantity\n"
+                                  "        return ok\n",
+                                  "    if not stock.reserve(order.quantity):\n        return 'rejected'\n"
+                                  "    order.confirmed = True\n    return 'confirmed'\n"),
+        }
+        # A test of the incomplete Then ('rejects the request') passes all three implementations.
+        rejection_only = REJECT_TEST.replace("(result, order.confirmed, stock.available), ('rejected', False, 2)",
+                                             "result, 'rejected'")
+        for name, (reserve, decide) in implementations.items():
+            with self.subTest(implementation=name), tempfile.TemporaryDirectory() as folder:
+                project = Path(folder)
+                for package, source in (("stock", stock.format(body=reserve)), ("order", order.format(body=decide))):
+                    (project / "src" / package).mkdir(parents=True)
+                    (project / "src" / package / "api.py").write_text(source, encoding="utf-8")
+                (project / "tests").mkdir()
+                (project / "tests" / "test_reject.py").write_text(REJECT_TEST, encoding="utf-8")
+                (project / "tests" / "test_rejection_only.py").write_text(rejection_only, encoding="utf-8")
+
+                def run(pattern):
+                    return subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests",
+                                           "-p", pattern], cwd=project, capture_output=True, text=True)
+                full = run("test_reject.py")
+                self.assertEqual(full.returncode, 0 if name == "correct" else 1, full.stderr)
+                if name != "correct":
+                    self.assertIn("AssertionError", full.stderr)
+                self.assertEqual(run("test_rejection_only.py").returncode, 0)
+
+    def test_instructions_carry_ownership_and_complete_then_rules(self):
+        from harness.agent import SCAFFOLD_INSTRUCTIONS
+        from harness.claude import INSTRUCTIONS as REVIEW_INSTRUCTIONS
+        from harness.spec import SPEC_INSTRUCTIONS, SPEC_REVIEW_INSTRUCTIONS
+        rules = {
+            "spec ownership": (SPEC_INSTRUCTIONS, "Do not assign the same rule to several domains"),
+            "spec results": (SPEC_INSTRUCTIONS, "states that must stay unchanged"),
+            "spec restraint": (SPEC_INSTRUCTIONS, "does not become a new rejection duty"),
+            "review reads the brief first": (SPEC_REVIEW_INSTRUCTIONS, "before reading the draft"),
+            "review ownership": (SPEC_REVIEW_INSTRUCTIONS, "depends_on is development order, not ownership"),
+            "review then": (SPEC_REVIEW_INSTRUCTIONS, "only in the design and not in that scenario's Then"),
+            "scaffold": (SCAFFOLD_INSTRUCTIONS, "every result its Then states"),
+            "code review": (REVIEW_INSTRUCTIONS, "each result in a scenario's Then"),
+        }
+        for name, (instructions, rule) in rules.items():
+            with self.subTest(rule=name):
+                self.assertIn(rule, " ".join(instructions.split()))
 
     def test_spec_review_rejection_limit_stops_before_scaffold(self):
         result, claude, codex = self.run_with(reviewer=lambda *args: spec_review("changes_requested"))

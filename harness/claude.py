@@ -49,6 +49,9 @@ existing Green evidence. Do not demand a Red or code change unless an actionable
 Do not invent business rules or rewrite requirements, scenarios or verification commands.
 In phase 'review', independently inspect the implementation, baseline diff, tests, design and
 the supplied verification evidence. A passing test is necessary but is not proof of correctness.
+Trace each result in a scenario's Then back to what the requirement's tests actually assert. A
+result no test checks is a test gap, handled by the test protection and scope rules below; do not
+request product code changes for a test gap alone.
 Review only the selected requirement and regressions introduced by this work. Existing unrelated
 failures are reported separately. The design is a proposal, not authority over the contract.
 Approve when there are no actionable correctness, requirement, regression or test-integrity

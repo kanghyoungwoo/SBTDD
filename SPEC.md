@@ -129,13 +129,29 @@ Claude의 spec 단계는 outcome/summary/question/title/design/domains/requireme
 반환한다. 도메인은 DOM- ID와 `src/<패키지>` 형식의 code_paths를 가지며, 모든 요구사항은
 domain을 지정한다. design에는 도메인 용어집과 도메인 간 공개 API 사용 방식을 포함한다.
 하네스는 scaffold 전에 도메인 디렉터리를 만든다. 명세·설계의 이름과 API 구조는 제안할 수 있지만 업무 규칙이 빠져 있으면
-needs_input이다. 소스 코드는 생성하지 않는다. 요구사항·시나리오 연결은 기존 CLI의
+needs_input이다. 도메인의 description이나 design에는 그 도메인이 내리는 업무 결정, 소유 상태,
+다른 도메인이 협력할 때 호출하는 공개 API를 적고, 요구사항의 domain은 그 규칙의 주 책임
+도메인이다. 한 작업에서 여러 상태가 보인다는 이유로 같은 규칙을 여러 도메인에 중복 배정하지
+않는다. 각 Given/When 조건에서 brief가 명시하거나 필연적으로 요구하는 반환값·오류, 바뀌는
+상태, 유지되는 상태(실패 경로에서 보존할 상태 포함)를 모두 그 시나리오의 Then 문자열 하나에
+적고, 다른 시나리오의 Then으로 누락을 대신하지 않는다. brief의 사전조건과 제외 범위는 새
+의무가 되지 않으며 로그·저장 방식·트랜잭션 기법은 brief가 요구할 때만 관찰 결과다.
+소스 코드는 생성하지 않는다. 요구사항·시나리오 연결은 기존 CLI의
 계약 검증을 재사용한다. 시나리오마다 CHK-NNN과 tests/test_scenario_NNN.py를 대응시키고
 고정된 unittest discover 명령을 하네스가 생성한다. 모델이 검사 명령을 지정하지 않는다.
 
 하네스가 초안 계약을 만들고 검사한 뒤 Codex가 read-only sandbox에서 brief 기준으로 명세를
 검수한다. 응답은 verdict(approved/changes_requested/needs_input)/summary/question/
-findings(target/issue/change)다. changes_requested면 Claude가 previous_spec과 review를 받아
+findings(target/issue/change)다. 검수자는 초안을 읽기 전에 brief에서 조건별 규칙과 기대
+결과를 먼저 뽑는다. 그다음 각 규칙을 REQ → 결정·상태를 소유한 DOM → 협력 DOM과 공개 API에
+대조하고(depends_on은 개발 순서일 뿐 소유권 근거가 아니다), 조건별 기대 결과 각각을 SCN의
+Then에 대조한다. 설계에만 있고 해당 행동의 Then에 없는 결과는 누락이다. 같은 의미의 다른
+표현이나 다른 언어는 허용하며 결과 개수·문장 형태로 판단하지 않는다. changes_requested의
+finding은 대상 ID, brief의 근거와 누락·충돌 내용(issue), 필요한 보완(change)을 담는다.
+지어낸 규칙을 빼도 brief를 충족하면 수정 요청이고, 요구된 기능을 만들 수 없을 만큼 업무
+결정이 비어 있을 때만 그 결정 하나를 needs_input으로 묻는다. approved의 summary에는 확인한
+핵심 규칙과 결과를 짧게 적는다. 모의 응답 테스트는 이 흐름·저장·분기만 입증하며, 실제 검수
+품질은 실제 모델 평가로 따로 확인한다. changes_requested면 Claude가 previous_spec과 review를 받아
 명세를 다시 쓰고 하네스가 초안을 다시 만든다. 3라운드 안에 승인되지 않으면
 failed(spec_rejected), needs_input이면 질문과 함께 scaffold 전에 중단한다.
 검수자가 초안을 수정하면 scope_changed다.
@@ -147,6 +163,12 @@ SPEC.md는 설계·요구사항·BDD의 문서, harness.json은 실행 가능한
 Codex scaffold 단계는 src/와 tests/에 새 파일만 추가한다. 공개 API는 import 가능하고
 미구현 동작은 src/에서 NotImplementedError를 발생시킨다. 테스트는 Given/When/Then의
 실제 기대 결과를 단정하며 TODO 실패, skip, expectedFailure, 구현 자체의 mock을 쓰지 않는다.
+각 테스트는 When을 수행한 뒤 Then의 결과(반환값·오류, 바뀐 상태, 유지된 상태)를 모두 공개
+API로 읽어 검증한다(여러 결과를 튜플 하나로 비교해도 된다). 초기 Red는 미구현 API에
+도달했다는 실행 증거일 뿐이다. 첫 호출에서 스텁 예외가 나면 이후 단언은 실행되지 않으므로
+단언 수나 통과 여부로 의미 충족을 인증하지 않는다. 구현 검토(claude-codex)는 Then의 각
+결과를 실제 테스트의 단언에 역으로 대조하고, 테스트 누락만 있으면 제품 코드 변경을 요청하지
+않고 기존 테스트 보호·범위 규칙(needs_input)을 따른다.
 초기 스캐폴드에서는 일반 unittest 테스트 메서드를 사용하고 subTest를 쓰지 않는다.
 
 공통 CLI로 실제 검사를 실행한다. 각 시나리오에서 하나 이상의 테스트가 실행되고,

@@ -65,6 +65,9 @@ Use importable API stubs that raise NotImplementedError in src/ for unimplemente
 Do not implement business behavior yet. Constructors may initialize required simple state.
 For EACH scenario, create its exact test_files path with concrete unittest business assertions
 covering the scenario's Given/When/Then, importing the API via src (for example src.inventory.api).
+After performing the When, each test checks every result its Then states, reading the return value
+or error, the changed state and the state that must stay unchanged through public APIs (one tuple
+comparison may cover several results).
 Tests must assert expected behavior, not expect NotImplementedError, missing imports or TODOs.
 Do not use self.fail placeholders, skips, expectedFailure, subTest, mocks of the implementation,
 or artificial failures. Each test must reach the source stub and fail with NotImplementedError
