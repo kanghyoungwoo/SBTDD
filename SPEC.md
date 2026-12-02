@@ -339,7 +339,9 @@ BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
    implementation_defect와 qa_error의 brief_quote는 공백을 무시하고 BRIEF.md에 있어야 한다.
    어긋나면 invalid_response다. Codex는 판정하지 않는다.
    각 판정이 다루는 모듈 버전은 하네스가 실행한 버전이고, 판정자는 그 버전을 작업 폴더에 복사해
-   읽는다. 판정 응답을 받은 직후, 모듈을 폐기하거나 결함을 등록하기 전에 그 라운드에서 실패한
+   읽는다. 사본을 만든 직후 판정자를 부르기 전에 각 사본을 실행한 버전과 대조하고, 다르면(실행과
+   복사 사이에 저장한 경우, 나중에 되돌려 원본이 실행 당시와 같아지는 경우 포함) 판정 없이
+   changed_files와 함께 needs_input(inputs_changed)으로 멈춘다. 판정 응답을 받은 직후, 모듈을 폐기하거나 결함을 등록하기 전에 그 라운드에서 실패한
    모든 모듈(하네스가 test_integrity로 처리한 모듈 포함)을 이 버전과 대조한다. 하나라도
    다르면(판정을 기다리는 동안 저장한 경우 등) 그 라운드의 verdicts만 기록한다. 어떤 모듈도
    폐기·등록·롤백하지 않고 changed_files와 함께 needs_input(inputs_changed)으로 멈추며, 이

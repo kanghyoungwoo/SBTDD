@@ -372,6 +372,13 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                 (view / "qa").mkdir()
                 for requirement in judged:
                     shutil.copyfile(root / slot(requirement)[1], view / slot(requirement)[1])
+                # The judge must read exactly what ran. A save in between, even one undone before the judgment ends,
+                # would leave the project matching the run while the judge saw another version.
+                copied = tree_snapshot(view)
+                changed = [slot(r)[1] for r in judged if copied.get(slot(r)[1]) != ran[slot(r)[1]]]
+                if changed:
+                    raise AgentError("inputs_changed", "QA modules changed between their run and the judge's copy; "
+                                     "rerun to judge the current modules.", status="needs_input", changed_files=changed)
                 failures = [{"check": slot(r)[0], "requirement": r["id"], "description": r["description"],
                              "test": slot(r)[1], **{key: results[r["id"]][key] for key in ("exit_code", "reason")},
                              "stdout": results[r["id"]]["stdout"][-12000:], "stderr": results[r["id"]]["stderr"][-12000:]}

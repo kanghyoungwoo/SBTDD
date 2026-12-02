@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -409,6 +410,32 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(skipped.read_text(encoding="utf-8"), GOOD["REQ-VALUE"])
         self.assertEqual(result["qa_rounds"][0]["discarded"], [])
         self.assertEqual((result["qa_defects"], result["qa_rollbacks"]), ([], 0))
+
+    def test_judge_copy_differing_from_the_run_stops_before_judgment(self):
+        module = self.root / "qa" / "test_qa_001.py"
+        copy = shutil.copyfile
+
+        def copy_while_edited(source, target, *args, **kwargs):
+            if Path(source) != module:
+                return copy(source, target, *args, **kwargs)
+            ran = module.read_bytes()  # A -> B -> A: the copy gets B, the project ends with A again
+            module.write_text(GOOD["REQ-VALUE"], encoding="utf-8")
+            try:
+                return copy(source, target, *args, **kwargs)
+            finally:
+                module.write_bytes(ran)
+
+        fake = FakeAI(self, qa=lambda slot: WRONG_VALUE if slot["requirement"] == "REQ-VALUE"
+                      else GOOD[slot["requirement"]])
+        with patch("harness.auto.shutil.copyfile", copy_while_edited):
+            result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("needs_input", "inputs_changed"), result)
+        self.assertEqual(result["changed_files"], ["qa/test_qa_001.py"])
+        self.assertEqual(fake.contexts("qa_judge"), [])
+        self.assertEqual(module.read_text(encoding="utf-8"), WRONG_VALUE)
+        self.assertEqual((result["qa_rounds"][0]["verdicts"], result["qa_rounds"][0]["discarded"]), ([], []))
+        self.assertEqual((result["qa_defects"], result["qa_rollbacks"]), ([], 0))
+        self.assertNotIn("CHK-QA-001", self.qa_checks())
 
     def test_interruption_right_after_defect_registration_requires_approval(self):
         self.interrupt_after_defect_registration(FakeAI(self))
