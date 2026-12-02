@@ -306,7 +306,20 @@ def current_state(manifest, record):
 def verification_details(record, record_path=None):
     return {"verification_record": record_path or f".harness/runs/{record['run_id']}.json",
             "check_diagnostics": [{key: r.get(key) for key in ("id", "status", "reason", "exit_code")}
-                                  for r in record["results"]]}
+                                  | ({"tests": r["tests"]} if "tests" in r else {}) for r in record["results"]]}
+
+
+def behavioral_red(result, code_paths):
+    """Custom commands keep the exit-code contract. A harness unittest check is Red only when every
+    broken test failed an assertion or raised NotImplementedError from the requirement's code_paths;
+    load, import and environment errors are not evidence about the behavior."""
+    if "runner" not in result:
+        return True
+    broken = [o for o in result.get("test_outcomes", []) if o["outcome"] in ("failure", "error", "load_error")]
+    return bool(broken) and all(
+        o["outcome"] == "failure" or o["outcome"] == "error" and o["exception"] == "NotImplementedError"
+        and o["file"] is not None and any(Path(o["file"]).is_relative_to(path) for path in code_paths)
+        for o in broken)
 
 
 def red_details(record, expected, observed, record_path=None):
@@ -564,7 +577,8 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
         response, _ = call_agent("tests", 0, baseline, [])
         feedback = verify("red", "--requirement", requirement)
         failed = {r["id"] for r in feedback["results"]
-                  if r["status"] == "failed" and r["reason"] == "exit_code" and r["exit_code"] != 0}
+                  if r["status"] == "failed" and r["reason"] == "exit_code" and r["exit_code"] != 0
+                  and behavioral_red(r, code_paths)}
         if not response["red_check_ids"] or not set(response["red_check_ids"]) <= failed:
             return finish("needs_input", "red_not_observed",
                           message=f"Expected Red {response['red_check_ids']}; observed ordinary failures {sorted(failed)}. Inspect the checks and evidence before retrying.",

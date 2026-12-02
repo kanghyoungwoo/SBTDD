@@ -169,7 +169,7 @@ def make_manifest(spec, settings=None):
         "version": 1, "inputs": ["BRIEF.md", "SPEC.md", "src", "tests"],
         "agent": {"workflow": "claude-codex", "code_paths": ["src"], "test_paths": ["tests"]},
         "domains": spec["domains"], "requirements": spec["requirements"], "scenarios": spec["scenarios"],
-        "checks": [{"id": f"CHK-{i:03}", "kind": "acceptance", "scenarios": [scenario["id"]],
+        "checks": [{"id": f"CHK-{i:03}", "kind": "acceptance", "scenarios": [scenario["id"]], "runner": "unittest",
                     "command": ["{python}", "-B", "-m", "unittest", "discover", "-s", "tests",
                                 "-p", f"test_scenario_{i:03}.py"]}
                    for i, scenario in enumerate(spec["scenarios"], 1)],

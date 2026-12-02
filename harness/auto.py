@@ -157,6 +157,17 @@ def approved(record, use_claude):
             and (not use_claude or record.get("review_status") == "approved"))
 
 
+def integrity_reason(result):
+    tests = result.get("tests")
+    if tests is None:
+        return "The QA module produced no unittest outcome report."
+    found = [f"{tests[key]} {label}" for key, label in (("skipped", "skipped"),
+                                                        ("expected_failures", "expected failure(s)"),
+                                                        ("unexpected_successes", "unexpected success(es)")) if tests[key]]
+    return (f"Ran {tests['run']} test(s): {', '.join(found) or 'no test ran'}. QA modules must run real "
+            "assertions without skips, expectedFailure or empty discovery.")
+
+
 def details(result):
     return {key: result[key] for key in ("message", "question") if key in result}
 
@@ -203,7 +214,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
 
     def qa_check(manifest, requirement):
         check_id, path = slot(requirement)
-        return {"id": check_id, "kind": "qa",
+        return {"id": check_id, "kind": "qa", "runner": "unittest",
                 "scenarios": [s["id"] for s in manifest["scenarios"] if s["requirement"] == requirement["id"]],
                 "command": ["{python}", "-B", "-m", "unittest", "discover", "-s", "qa", "-p", path[3:]]}
 
@@ -312,32 +323,41 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
             if changed:
                 raise AgentError("inputs_changed", "QA tests changed project files while running.",
                                  status="needs_input", changed_files=changed)
-            entry["results"] = [{key: result[key] for key in ("id", "status", "reason", "exit_code")}
-                                for result in results.values()]
+            entry["results"] = [{key: result[key] for key in ("id", "status", "reason", "exit_code", "tests")
+                                 if key in result} for result in results.values()]
             register([r for r in pending if results[r["id"]]["status"] == "passed"])
             failed = [r for r in pending if results[r["id"]]["status"] != "passed"]
             save()
             if not failed:
                 continue
 
-            (view / "qa").mkdir()
-            for requirement in failed:
-                shutil.copyfile(root / slot(requirement)[1], view / slot(requirement)[1])
-            failures = [{"check": slot(r)[0], "requirement": r["id"], "description": r["description"],
-                         "test": slot(r)[1], **{key: results[r["id"]][key] for key in ("exit_code", "reason")},
-                         "stdout": results[r["id"]]["stdout"][-12000:], "stderr": results[r["id"]]["stderr"][-12000:]}
-                        for r in failed]
-            judgment = claude("judge", {"phase": "qa_judge", "failures": failures}, folder, view)
-            verdicts = {verdict["check"]: verdict for verdict in judgment["verdicts"]}
-            if len(verdicts) != len(judgment["verdicts"]) or set(verdicts) != {slot(r)[0] for r in failed}:
-                raise AgentError("invalid_response", "The judgment must give exactly one verdict per failed QA check.")
-            unsupported = sorted(v["check"] for v in judgment["verdicts"]
-                                 if v["verdict"] != "needs_input" and not quoted(brief, v["brief_quote"]))
-            if unsupported:
-                raise AgentError("invalid_response", f"Judgment quotes not found in BRIEF.md for {unsupported}.")
-            entry["verdicts"] = judgment["verdicts"]
+            # Skips, expected failures and empty runs break the QA rules whatever the brief says,
+            # so the harness itself rejects those modules without asking the judge.
+            verdicts = {slot(r)[0]: {"check": slot(r)[0], "verdict": "qa_error", "brief_quote": "", "by": "harness",
+                                     "reason": integrity_reason(results[r["id"]])}
+                        for r in failed if results[r["id"]]["reason"] == "test_integrity"}
+            judged = [r for r in failed if slot(r)[0] not in verdicts]
+            if judged:
+                (view / "qa").mkdir()
+                for requirement in judged:
+                    shutil.copyfile(root / slot(requirement)[1], view / slot(requirement)[1])
+                failures = [{"check": slot(r)[0], "requirement": r["id"], "description": r["description"],
+                             "test": slot(r)[1], **{key: results[r["id"]][key] for key in ("exit_code", "reason")},
+                             "stdout": results[r["id"]]["stdout"][-12000:], "stderr": results[r["id"]]["stderr"][-12000:]}
+                            for r in judged]
+                judgment = claude("judge", {"phase": "qa_judge", "failures": failures}, folder, view)
+                judged_verdicts = {verdict["check"]: verdict for verdict in judgment["verdicts"]}
+                if (len(judged_verdicts) != len(judgment["verdicts"])
+                        or set(judged_verdicts) != {slot(r)[0] for r in judged}):
+                    raise AgentError("invalid_response", "The judgment must give exactly one verdict per failed QA check.")
+                unsupported = sorted(v["check"] for v in judgment["verdicts"]
+                                     if v["verdict"] != "needs_input" and not quoted(brief, v["brief_quote"]))
+                if unsupported:
+                    raise AgentError("invalid_response", f"Judgment quotes not found in BRIEF.md for {unsupported}.")
+                verdicts.update(judged_verdicts)
+            entry["verdicts"] = [verdicts[slot(r)[0]] for r in failed]
             save()
-            if any(verdict["verdict"] == "needs_input" for verdict in judgment["verdicts"]):
+            if judged and any(verdict["verdict"] == "needs_input" for verdict in judgment["verdicts"]):
                 return finish("needs_input", "qa_question", question=judgment["question"], message=judgment["summary"])
 
             for requirement in failed:

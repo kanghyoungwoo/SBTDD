@@ -45,6 +45,10 @@ def module(assertion):
 GOOD = {"REQ-VALUE": module("self.assertEqual(value(), 2)"),
         "REQ-DOUBLE": module("self.assertEqual(double(-3), -6)")}
 WRONG_VALUE = module("self.assertEqual(value(), 3)")
+SKIPPED = module("self.skipTest('later')")
+EXPECTED_FAILURE = ("import unittest\nfrom src.value.app import double, value\n"
+                    "class Tests(unittest.TestCase):\n    @unittest.expectedFailure\n"
+                    "    def test_behavior(self):\n        self.assertEqual(double(-3), 6)\n")
 
 
 def verdict(check, kind, quote=""):
@@ -302,6 +306,51 @@ class AutoTests(unittest.TestCase):
                          [("REQ-VALUE", "final_review"), ("REQ-DOUBLE", "final_review")])
         self.assertIn(APP.as_posix(), resumed.contexts("review")[1]["changed_files"])
 
+    def test_skipped_or_expected_failure_qa_is_rewritten_not_registered(self):
+        invalid = {"REQ-VALUE": SKIPPED, "REQ-DOUBLE": EXPECTED_FAILURE}
+        fake = FakeAI(self, implementation=FIXED,
+                      qa=lambda slot: GOOD[slot["requirement"]] if "previous" in slot else invalid[slot["requirement"]])
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("passed", "qa_verified"), result)
+        first = result["qa_rounds"][0]
+        self.assertEqual(first["registered"], [])
+        self.assertEqual([(item["check"], item["verdict"]["by"]) for item in first["discarded"]],
+                         [("CHK-QA-001", "harness"), ("CHK-QA-002", "harness")])
+        self.assertEqual([r["reason"] for r in first["results"]], ["test_integrity"] * 2)
+        self.assertNotIn("qa_judge", fake.phases("claude"))
+        rewrite = {slot["requirement"]: slot for slot in fake.contexts("qa")[1]["slots"]}
+        self.assertIn("skipped", rewrite["REQ-VALUE"]["judgment"]["reason"])
+        self.assertIn("expected failure", rewrite["REQ-DOUBLE"]["judgment"]["reason"])
+        self.assertEqual(sorted(self.qa_checks()), ["CHK-QA-001", "CHK-QA-002"])
+
+        # The registered check keeps the rule: a later skip is not Green in a full run.
+        from harness.agent import verification_cli
+        (self.root / "qa" / "test_qa_001.py").write_text(SKIPPED, encoding="utf-8")
+        run = verification_cli(self.root, load_manifest(self.root), "run")
+        qa = next(r for r in run["results"] if r["id"] == "CHK-QA-001")
+        self.assertEqual((qa["status"], qa["reason"], qa["tests"]["run"], qa["tests"]["skipped"]),
+                         ("failed", "test_integrity", 1, 1))
+
+    def test_generated_check_red_needs_behavior_failure_not_import_error(self):
+        self.assertEqual(self.run_auto(FakeAI(self, implementation=FIXED),
+                                       brief_path=self.brief)["reason"], "qa_verified")
+        (self.root / APP).write_text("def double(x):\n    return x * 2\n", encoding="utf-8")
+        missing = FakeAI(self, implementation=FIXED)
+        result = self.run_auto(missing)
+        self.assertEqual((result["status"], result["reason"], result["requirement"]),
+                         ("needs_input", "red_not_observed", "REQ-VALUE"))
+        self.assertEqual(missing.contexts("implement"), [])
+        agent = json.loads((self.root / result["requirements"][-1]["record"]).read_text(encoding="utf-8"))
+        self.assertEqual(agent["observed_red_check_ids"], [])
+        diagnostics = {c["id"]: c for c in agent["check_diagnostics"]}
+        self.assertEqual(diagnostics["CHK-001"]["tests"]["load_errors"], 1)
+
+        (self.root / APP).write_text(FIXED.replace("return 2", "return 1"), encoding="utf-8")
+        mismatch = FakeAI(self, implementation=FIXED)
+        self.assertEqual(self.run_auto(mismatch)["reason"], "qa_verified")
+        failures = {f["id"]: f for f in mismatch.contexts("implement")[0]["failures"]}
+        self.assertEqual(failures["CHK-001"]["tests"]["failures"], 1)
+
     def test_judgment_must_quote_the_brief(self):
         fake = FakeAI(self, judge=lambda failure: verdict(failure["check"], "implementation_defect", "음수는 거부한다"))
         result = self.run_auto(fake, brief_path=self.brief)
@@ -360,6 +409,25 @@ class AutoContractTests(unittest.TestCase):
         self.assertIn("--brief", self.cli("auto", expected=2)["error"])
         (self.root / "harness.json").write_text("{}", encoding="utf-8")
         self.assertIn("--brief", self.cli("auto", "--brief", "request.md", expected=2)["error"])
+
+    def test_runner_marks_only_python_unittest_commands(self):
+        from harness.spec import make_manifest
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        for name in ("BRIEF.md", "SPEC.md"):
+            (root / name).write_text("x", encoding="utf-8")
+        for name in ("src", "tests"):
+            (root / name).mkdir()
+        manifest = make_manifest(specification())
+        self.assertEqual({check.get("runner") for check in manifest["checks"]}, {"unittest"})
+        for change in ({"runner": "pytest"}, {"command": ["{python}", "-m", "pytest"]},
+                       {"command": ["python", "-m", "unittest"]}):
+            with self.subTest(change=change):
+                (root / "harness.json").write_text(json.dumps(dict(manifest, checks=[
+                    dict(check, **change) for check in manifest["checks"]])), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_manifest(root)
 
     def test_validators_reject_inconsistent_responses(self):
         judgment = {"summary": "Judged", "question": "", "verdicts": [verdict("CHK-QA-001", "qa_error", VALUE_QUOTE)]}

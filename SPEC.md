@@ -70,6 +70,14 @@ Python 실행 파일로 치환한다. 검사별 `timeout_seconds`는 양의 정�
 종료 코드 0은 passed, 그 외 종료 코드·실행 실패·시간 초과는 failed다.
 명령과 그 하위 프로그램은 사용자 코드이므로 신뢰할 수 있는 프로젝트에서 실행한다.
 
+선택 필드 `"runner": "unittest"`는 `{python} ... -m unittest ...` 명령에만 쓸 수 있다. init과
+auto는 자신이 만든 검사에 이 필드를 붙인다. 하네스는 `-m unittest`를 같은 인자와 같은 출력·종료
+코드의 내장 러너로 바꿔 실행하고, 테스트마다 결과(성공·실패·오류·로딩 오류·skip·expected
+failure·unexpected success)와 예외 타입, 예외가 발생한 파일을 기록한다. 결과에는 개수를 담은
+`tests`와 성공 외 결과 목록인 `test_outcomes`가 붙는다. 이 검사는 종료 코드 0이어도 실행한
+테스트가 없거나 성공하지 않은 테스트가 하나라도 있으면 failed(test_integrity)다. 결과 보고가
+없을 때도 마찬가지다. runner가 없는 사용자 정의 명령은 종료 코드 계약을 그대로 따른다.
+
 ## 검증 이력과 변경
 
 `inputs`는 프로젝트 루트 기준 파일 또는 디렉터리 목록이다. 경로는 존재해야 하며
@@ -178,6 +186,9 @@ python -m harness [--root PROJECT] agent [--requirement ID]
    이미 충분한 실패 테스트가 있으면 그대로 사용한다.
 4. 선택한 요구사항을 다시 실행한다. Codex가 지목한 검사에 일반적인 비영 종료 코드가
    관측되어야 구현 단계로 진행한다. 실행 실패·시간 초과는 Red 증거로 사용하지 않는다.
+   runner가 unittest인 검사는 실패한 테스트가 하나 이상이고, 그 모두가 단정 실패이거나
+   선택한 요구사항의 code_paths에서 발생한 NotImplementedError여야 Red다. 테스트 로딩·import
+   오류와 그 밖의 예외(누락된 의존성, 테스트 코드의 오류 등)는 Red 증거가 아니다.
 5. 구현 단계는 code_paths의 파일만 수정한다. 선택한 요구사항에 도메인이 있으면 그 도메인의
    code_paths로 좁힌다. Claude 검토의 수정 요청도 같은 범위로 제한한다. 테스트와 나머지
    추적 입력은 고정한다.
@@ -304,7 +315,11 @@ BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
    바뀌면 inputs_changed, 증거가 바뀌면 무결성 표시와 함께 evidence_changed로 중단한다.
    outputs에 해당하는 경로는 이 비교에서 제외한다.
 3. 등록: 통과한 모듈은 해당 요구사항의 모든 시나리오에 연결한 `qa` 검사로 계약에 추가하고
-   inputs에 `qa`를 추가한다. 계약 변경과 QA 모듈 폐기는 하네스만 수행한다.
+   inputs에 `qa`를 추가한다. 계약 변경과 QA 모듈 폐기는 하네스만 수행한다. QA 검사는
+   `"runner": "unittest"`로 실행·등록되므로 skip, expectedFailure, 빈 실행은 통과가 아니며
+   등록 후 전체 검사에서도 같은 규칙을 적용한다. test_integrity로 실패한 모듈은 brief와
+   무관한 규칙 위반이므로 판정자에게 보내지 않는다. 하네스가 `by: harness`인 qa_error로
+   처리하고(brief_quote는 비움) 아래 qa_error 절차를 따른다.
 4. 판정: 실패한 모듈은 Claude가 읽기 전용으로 판정한다. 작업 폴더에는 QA와 같은 파일과
    실패한 모듈만 있고 구현은 없다. 응답은 summary/question/verdicts(check/verdict/brief_quote/
    reason)이며 실패 검사마다 verdict가 정확히 하나다. 판정 근거는 SPEC이 아니라 brief이고,

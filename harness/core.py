@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 import hashlib
@@ -7,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import venv
@@ -21,6 +23,64 @@ NEVER_OUTPUTS = {".git", ".harness", ".venv"}
 VENV_WITH_PIP = True
 DISTRIBUTIONS = ("import importlib.metadata as m; print('\\n'.join(sorted("
                  "'%s==%s' % (d.metadata['Name'], d.version) for d in m.distributions())))")
+
+# Runs exactly like 'python -m unittest ARGS' (same output and exit code) and also writes every
+# test outcome, with the exception type and the file that raised it, to HARNESS_UNITTEST_REPORT.
+UNITTEST_RUNNER = r"""
+import json, os, sys, traceback, unittest
+from pathlib import Path
+
+def origin(err):
+    frames = traceback.extract_tb(err[2])
+    if not frames:
+        return None
+    path = Path(frames[-1].filename).resolve()
+    try:
+        return path.relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+class Result(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.outcomes = []
+    def note(self, test, outcome, err=None):
+        item = {"test": test.id(), "outcome": outcome}
+        if err is not None:
+            item.update(exception=err[0].__name__, file=origin(err))
+        self.outcomes.append(item)
+    def addSuccess(self, test):
+        super().addSuccess(test); self.note(test, "passed")
+    def addFailure(self, test, err):
+        super().addFailure(test, err); self.note(test, "failure", err)
+    def addError(self, test, err):
+        super().addError(test, err)
+        loading = type(test).__name__ in ("_FailedTest", "_ErrorHolder")
+        self.note(test, "load_error" if loading else "error", err)
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            self.note(subtest, "failure" if issubclass(err[0], test.failureException) else "error", err)
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason); self.note(test, "skipped")
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err); self.note(test, "expected_failure")
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test); self.note(test, "unexpected_success")
+
+class Runner(unittest.TextTestRunner):
+    resultclass = Result
+    def run(self, test):
+        result = super().run(test)
+        with open(os.environ["HARNESS_UNITTEST_REPORT"], "w", encoding="utf-8") as report:
+            json.dump({"run": result.testsRun, "outcomes": result.outcomes}, report)
+        return result
+
+unittest.main(module=None, argv=["python -m unittest", *sys.argv[1:]], testRunner=Runner)
+"""
+TEST_COUNTS = {"passed": "passed", "failure": "failures", "error": "errors", "load_error": "load_errors",
+               "skipped": "skipped", "expected_failure": "expected_failures",
+               "unexpected_success": "unexpected_successes"}
 
 
 class HarnessError(ValueError):
@@ -98,7 +158,7 @@ def load_manifest(root):
         "domains": ({"id", "description", "code_paths"}, set()),
         "requirements": ({"id", "description"}, {"domain"}),
         "scenarios": ({"id", "requirement", "given", "when", "then"}, set()),
-        "checks": ({"id", "kind", "scenarios", "command"}, {"timeout_seconds"}),
+        "checks": ({"id", "kind", "scenarios", "command"}, {"timeout_seconds", "runner"}),
     }
     indexes = {}
     all_ids = set()
@@ -123,6 +183,10 @@ def load_manifest(root):
         text_list(check["command"], f"{check['id']}.command")
         timeout = check.get("timeout_seconds", 30)
         require(type(timeout) is int and timeout > 0, f"{check['id']}: timeout_seconds must be a positive integer")
+        if "runner" in check:
+            require(check["runner"] == "unittest", f"{check['id']}: runner must be unittest")
+            require(check["command"][0] == "{python}" and unittest_module(check["command"]) is not None,
+                    f"{check['id']}: the unittest runner needs a '{{python}} ... -m unittest' command")
         for scenario_id in check["scenarios"]:
             require(scenario_id in indexes["scenarios"], f"{check['id']}: unknown scenario {scenario_id}")
     for requirement in data["requirements"]:
@@ -304,16 +368,40 @@ def read_settings_file(path):
     return settings
 
 
+def unittest_module(command):
+    return next((i for i in range(1, len(command) - 1) if command[i:i + 2] == ["-m", "unittest"]), None)
+
+
+def unittest_report(path):
+    text = path.read_text(encoding="utf-8")
+    path.unlink()
+    if not text:
+        return None
+    data = json.loads(text)
+    counts = Counter(item["outcome"] for item in data["outcomes"])
+    tests = {"run": data["run"], **{key: counts[outcome] for outcome, key in TEST_COUNTS.items()}}
+    return tests, [item for item in data["outcomes"] if item["outcome"] != "passed"]
+
+
 def execute_check(root, check, python=None):
     command = [python or sys.executable if part == "{python}" else part for part in check["command"]]
     result = {"id": check["id"], "command": command, "status": "failed", "exit_code": None,
               "stdout": "", "stderr": "", "reason": "exit_code"}
+    executed, environment, report = command, dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1"), None
+    if check.get("runner") == "unittest":
+        # Harness-generated checks: the same unittest run, plus per-test outcomes written outside the project.
+        index = unittest_module(command)
+        executed = [*command[:index], "-c", UNITTEST_RUNNER, *command[index + 2:]]
+        handle, name = tempfile.mkstemp(prefix="harness-unittest-", suffix=".json")
+        os.close(handle)
+        report = Path(name)
+        environment["HARNESS_UNITTEST_REPORT"] = name
+        result["runner"] = "unittest"
     started = time.monotonic()
     try:
         process = run_command(
-            command, cwd=root, text=True, encoding="utf-8", errors="replace",
-            timeout=check.get("timeout_seconds", 30),
-            env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1"),
+            executed, cwd=root, text=True, encoding="utf-8", errors="replace",
+            timeout=check.get("timeout_seconds", 30), env=environment,
         )
         result.update(exit_code=process.returncode, stdout=process.stdout, stderr=process.stderr,
                       status="passed" if process.returncode == 0 else "failed")
@@ -324,6 +412,13 @@ def execute_check(root, check, python=None):
     except OSError as error:
         result.update(reason="launch_error", stderr=str(error))
     result["duration_seconds"] = round(time.monotonic() - started, 3)
+    if report is not None:
+        summary = unittest_report(report)
+        if summary is not None:
+            result["tests"], result["test_outcomes"] = summary
+        # Exit code 0 is Green only when every test that ran passed: no skips, expected failures or empty runs.
+        if result["status"] == "passed" and (summary is None or summary[1] or not 0 < summary[0]["run"] == summary[0]["passed"]):
+            result.update(status="failed", reason="test_integrity")
     return result
 
 
