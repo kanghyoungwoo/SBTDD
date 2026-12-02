@@ -132,7 +132,7 @@ python -B -m harness --root ../NewProject agent
 python -B -m harness --root ../NewProject status
 ```
 
-`init`은 구현을 자동 시작하지 않습니다. 응답의 `next_command`는 첫 요구사항을 명시적으로 선택하는 실행 명령입니다. 요구사항이 여러 개라면 `agent --requirement ID`로 하나씩 처리합니다.
+`init`은 구현을 자동 시작하지 않습니다. 응답의 `next_command`는 개발 순서상 첫 요구사항을 명시적으로 선택하는 실행 명령입니다. `depends_on`이 있으면 선행 요구사항이 먼저입니다. 요구사항이 여러 개라면 `agent --requirement ID`로 하나씩 처리합니다.
 
 질문이 반환되면 `question`, `message`, `draft`를 확인하고 요구사항을 보완합니다. 이미 초기화된 프로젝트에는 `init`을 다시 적용하지 않고 기존 계약을 검토한 뒤 `agent`를 사용합니다.
 
@@ -161,9 +161,9 @@ flowchart TD
 ```
 
 1. **명세와 검수:** 위 `init`과 같습니다.
-2. **개발:** 계약 순서대로 요구사항마다 `agent`를 실행합니다. 이미 통과한 요구사항도 Claude 설계·검토를 거칩니다.
+2. **개발:** 요구사항마다 `agent`를 실행합니다. `depends_on`의 선행 요구사항을 먼저, 나머지는 계약 순서대로 진행합니다. 이미 통과한 요구사항도 Claude 설계·검토를 거칩니다.
 3. **독립 QA:** Claude가 요구사항마다 `qa/test_qa_NNN.py` 하나를 작성합니다. 작업 폴더에는 `BRIEF.md`, `SPEC.md`와 `init`이 만든 미구현 stub만 있어 구현과 기존 테스트를 보지 못합니다. Claude는 파일을 쓰지 않고 코드를 JSON으로 돌려주며, 저장은 하네스가 합니다.
-4. **판정:** 실패한 QA 테스트는 바로 수정 루프로 보내지 않고 Claude의 읽기 전용 판정을 거칩니다. 판정 작업 폴더에도 구현은 없습니다.
+4. **판정:** 실패한 QA 테스트는 바로 수정 루프로 보내지 않고 Claude의 읽기 전용 판정을 거칩니다. 판정 작업 폴더에도 구현은 없습니다. 판정자는 원본 로그 대신 검사 ID, 실패 종류, 예외 타입·메시지, QA 모듈의 실패 줄을 받고, 기대값·관측값은 실행 결과로 확정될 때만 받습니다. 트레이스백이 구현 소스를 인용하는 원본 출력은 라운드 기록에만 남습니다.
 
 판정 규칙은 다음과 같습니다.
 
@@ -178,6 +178,17 @@ flowchart TD
 멈춘 뒤 `--brief` 없이 `auto`를 다시 실행하면 현재 파일을 새로 검증하고 이어갑니다. `agent`로 완료됐고 지금도 통과하는 요구사항은 건너뛰고, 판정을 기다리던 QA 테스트부터 다시 판정합니다. `qa_question`이면 판정 근거인 `BRIEF.md`의 모호한 부분을 보완한 뒤 다시 실행합니다. QA 오류 횟수는 실행마다 새로 셉니다.
 
 사람 확인을 한 번 넣으려면 `init`으로 명세까지 만들고 SPEC.md를 확인한 뒤 `--brief` 없이 `auto`를 실행합니다. `auto`는 `init`으로 만든 프로젝트에서만 동작합니다. 독립 QA가 `init`의 stub을 API 기준으로 쓰기 때문입니다.
+
+### 예제: 주문 확정과 재고 예약
+
+[주문·재고 예제](examples/order_stock/README.md)는 두 도메인이 공개 API로 협력하는 brief입니다. 의도한 계약은 주문 요구사항을 계약 배열에서 먼저 두고 `depends_on`으로 재고 요구사항을 선행으로 지정하므로, `auto`는 재고 → 주문 순서로 개발합니다.
+
+```powershell
+python -B -m harness --root ../OrderStock init --brief examples/order_stock/brief.md
+python -B -m harness --root ../OrderStock auto
+```
+
+실제 모델 사용량을 소모합니다. 같은 흐름을 모델 호출 없이 확인하려면 [릴리스 검증](#데모와-개발-검증)을 실행합니다.
 
 ## 기존 프로젝트에서 사용하기
 
@@ -467,7 +478,14 @@ python -B -m harness run
 python -B -m harness status
 ```
 
-테스트 모음은 CLI, AI 실행기, 역할 분리, 초기화·명세 검수, 도메인, 자동 실행·독립 QA·판정, 변경 감지·증거 보호를 다룹니다. 하네스 자체의 요구사항과 검사 연결은 [harness.json](harness.json), 상세 설계는 [SPEC.md](SPEC.md)를 참고하세요.
+릴리스 검증은 [주문·재고 예제](examples/order_stock/README.md)를 임시 프로젝트에서 `init`부터 `qa_verified`까지 실행하고, 기존 [재고 예제](examples/inventory/harness.json)의 `check`·`run`·`status` 흐름을 확인합니다. Claude·Codex 응답만 테스트 대역이고 테스트 실행과 계약·실행 기록은 실제 코드가 만듭니다. 테스트를 직접 실행하거나, 저장소 계약의 `REQ-RELEASE` 검사로 실행합니다.
+
+```powershell
+python -B -m unittest tests.test_release -v
+python -B -m harness run --requirement REQ-RELEASE
+```
+
+테스트 모음은 CLI, AI 실행기, 역할 분리, 초기화·명세 검수, 도메인, 자동 실행·독립 QA·판정, 주문·재고 릴리스 검증, 변경 감지·증거 보호를 다룹니다. 하네스 자체의 요구사항과 검사 연결은 [harness.json](harness.json), 상세 설계는 [SPEC.md](SPEC.md)를 참고하세요.
 
 ## 현재 범위
 

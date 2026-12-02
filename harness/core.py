@@ -25,10 +25,16 @@ DISTRIBUTIONS = ("import importlib.metadata as m; print('\\n'.join(sorted("
                  "'%s==%s' % (d.metadata['Name'], d.version) for d in m.distributions())))")
 
 # Runs exactly like 'python -m unittest ARGS' (same output and exit code) and also writes every
-# test outcome, with the exception type and the file that raised it, to HARNESS_UNITTEST_REPORT.
+# test outcome to HARNESS_UNITTEST_REPORT: the exception type and message, the file that raised it
+# and the failing line of the test module. A failed assertEqual also states its expected and
+# observed values when exactly one argument of the test's call is a literal; nothing else is
+# labeled. The runner only observes: it reads frames and the test's source, and prints nothing.
 UNITTEST_RUNNER = r"""
-import json, os, sys, traceback, unittest
+import ast, json, os, sys, traceback, unittest
 from pathlib import Path
+from unittest.util import safe_repr
+
+EQUAL = unittest.TestCase.assertEqual.__code__
 
 def origin(err):
     frames = traceback.extract_tb(err[2])
@@ -40,27 +46,82 @@ def origin(err):
     except ValueError:
         return str(path)
 
+def message(err, loading):
+    try:
+        text = str(err[1])
+    except Exception:
+        return "<exception str() failed>"
+    # unittest wraps an import failure in an ImportError whose message holds the whole traceback; keep its last line.
+    lines = text.strip().splitlines()
+    return (lines[-1] if loading and lines else text)[:2000]
+
+def test_line(test, tb):
+    module = getattr(sys.modules.get(type(getattr(test, "test_case", test)).__module__), "__file__", None)
+    if module is None:
+        return None
+    module = Path(module).resolve()
+    lines = [frame.lineno for frame in traceback.extract_tb(tb) if Path(frame.filename).resolve() == module]
+    return lines[-1] if lines else None
+
+def literal(node):
+    try:
+        ast.literal_eval(node)
+    except Exception:
+        return False
+    return True
+
+def stated(tb):
+    # A failed assertEqual states its expectation when exactly one argument of the test's call is a literal;
+    # the other argument is the observed value. Anything else stays unlabeled.
+    try:
+        caller = None
+        while tb is not None and tb.tb_frame.f_code is not EQUAL:
+            caller, tb = tb, tb.tb_next
+        if tb is None or caller is None:
+            return {}
+        tree = ast.parse(Path(caller.tb_frame.f_code.co_filename).read_text(encoding="utf-8"))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and len(node.args) >= 2
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == "assertEqual"
+                 and node.lineno <= caller.tb_lineno <= node.end_lineno]
+        if len(calls) != 1:
+            return {}
+        first, second = (literal(node) for node in calls[0].args[:2])
+        if first == second:
+            return {}
+        values = tb.tb_frame.f_locals
+        expected, observed = (values["first"], values["second"]) if first else (values["second"], values["first"])
+        return {"expected": safe_repr(expected)[:1000], "observed": safe_repr(observed)[:1000]}
+    except Exception:
+        return {}
+
 class Result(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.outcomes = []
-    def note(self, test, outcome, err=None):
+    def note(self, test, outcome, err=None, values=None):
         item = {"test": test.id(), "outcome": outcome}
         if err is not None:
-            item.update(exception=err[0].__name__, file=origin(err))
+            item.update(exception=err[0].__name__, file=origin(err), message=message(err, outcome == "load_error"),
+                        **(values or {}))
+            line = None if outcome == "load_error" else test_line(test, err[2])
+            if line is not None:
+                item["line"] = line
         self.outcomes.append(item)
     def addSuccess(self, test):
         super().addSuccess(test); self.note(test, "passed")
     def addFailure(self, test, err):
-        super().addFailure(test, err); self.note(test, "failure", err)
+        values = stated(err[2])  # before unittest trims the assertion frames from the traceback
+        super().addFailure(test, err); self.note(test, "failure", err, values)
     def addError(self, test, err):
         super().addError(test, err)
         loading = type(test).__name__ in ("_FailedTest", "_ErrorHolder")
         self.note(test, "load_error" if loading else "error", err)
     def addSubTest(self, test, subtest, err):
+        failed = err is not None and issubclass(err[0], test.failureException)
+        values = stated(err[2]) if failed else None
         super().addSubTest(test, subtest, err)
         if err is not None:
-            self.note(subtest, "failure" if issubclass(err[0], test.failureException) else "error", err)
+            self.note(subtest, "failure" if failed else "error", err, values)
     def addSkip(self, test, reason):
         super().addSkip(test, reason); self.note(test, "skipped")
     def addExpectedFailure(self, test, err):

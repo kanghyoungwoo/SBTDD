@@ -36,7 +36,9 @@ Inspect `status`, `reason`, `question`, `record` and `draft`. `ready` means ever
 reached an unimplemented source stub; it is not completed implementation. Read the generated
 BRIEF.md, SPEC.md and scenario assertions for unconfirmed assumptions before starting `agent`.
 If implementation was requested and the contract matches the user intent, continue with the
-returned `next_command`. With multiple requirements, process the selected IDs sequentially.
+returned `next_command`. With multiple requirements, process the selected IDs one at a time in
+development order: `depends_on` prerequisites first, otherwise contract order. `next_command`
+already selects the first of them.
 
 ## End to end
 

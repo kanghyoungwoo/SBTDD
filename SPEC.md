@@ -49,6 +49,7 @@ Given/When/Then의 원본은 JSON이다. 별도 Gherkin 사본이나 파서를 �
 | REQ-AUTO | brief에서 모든 요구사항 개발, 독립 QA, brief 근거의 읽기 전용 판정을 거쳐 완료하거나 근거와 함께 멈춘다. |
 | REQ-OUTPUTS | 임시 폴더와 사람이 선언한 outputs의 파일 쓰기는 허용하고, 추적 입력·계약·증거·`.venv`는 계속 보호한다. |
 | REQ-ENVIRONMENT | 사람이 정한 setup으로 세션마다 `.venv`를 새로 만들고, 환경이 바뀐 결과를 stale로 보며, 네트워크는 사람이 허용할 때만 연다. |
+| REQ-RELEASE | 주문·재고 예제로 다중 도메인 개발을 brief부터 qa_verified까지 모델 호출 없이 재실행해 검증하고, 기존 계약의 검증 흐름이 그대로인지 확인한다. |
 
 ## CLI 계약
 
@@ -77,8 +78,12 @@ Python 실행 파일로 치환한다. 검사별 `timeout_seconds`는 양의 정�
 선택 필드 `"runner": "unittest"`는 `{python} ... -m unittest ...` 명령에만 쓸 수 있다. init과
 auto는 자신이 만든 검사에 이 필드를 붙인다. 하네스는 `-m unittest`를 같은 인자와 같은 출력·종료
 코드의 내장 러너로 바꿔 실행하고, 테스트마다 결과(성공·실패·오류·로딩 오류·skip·expected
-failure·unexpected success)와 예외 타입, 예외가 발생한 파일을 기록한다. 결과에는 개수를 담은
-`tests`와 성공 외 결과 목록인 `test_outcomes`가 붙는다. 종료 코드와 관계없이 수집한 테스트가
+failure·unexpected success)와 예외 타입·메시지, 예외가 발생한 파일, 테스트 모듈에서 실패한 줄을
+기록한다(로딩 오류는 메시지의 마지막 줄만 남기고 줄 번호는 없다). 실패한 assertEqual은 테스트의
+호출 인자 중 정확히 하나가 리터럴일 때만 그 값을 expected, 다른 인자를 observed로 기록한다.
+둘 다 리터럴이거나 둘 다 아니면(이름으로 된 기대값 등) 어느 쪽이 기대값인지 추정하지 않는다.
+러너는 프레임과 테스트 소스를 읽기만 하므로 출력과 종료 코드는 일반 unittest와 같다. 결과에는
+개수를 담은 `tests`와 성공 외 결과 목록인 `test_outcomes`가 붙는다. 종료 코드와 관계없이 수집한 테스트가
 없거나(로딩 오류 없이 실행 0건), skip·expected failure·unexpected success가 하나라도 있으면
 failed(test_integrity)다. 같은 검사에 단정 실패가 섞여 있어도 마찬가지다. 종료 코드 0인데 결과
 보고가 없을 때도 test_integrity다. import·로딩 오류는 빈 테스트가 아니라 일반 실패(exit_code)로
@@ -183,8 +188,8 @@ unittest의 결과와 traceback에서 이를 확인한다. 선언된 red_check_i
 동일한 Red 기록을 보존한다. 이후 agent가 실제 프로젝트 위치에서 기준 검사를 다시 실행한다.
 
 ready(종료 코드 0)는 구현 준비 완료이며 테스트 상태는 failed다. needs_input은 1,
-error는 2다. ready 응답에 생성 파일, 요구사항 ID, fingerprint, red_check_ids와 첫 대상의
-next_command를 제공한다. init은 구현을 자동 시작하지 않으며 오류·질문·초안·로그는 보존한다.
+error는 2다. ready 응답에 생성 파일, 요구사항 ID, fingerprint, red_check_ids와, 개발 순서
+(`depends_on`의 선행 요구사항 우선)상 첫 요구사항을 가리키는 next_command를 제공한다. init은 구현을 자동 시작하지 않으며 오류·질문·초안·로그는 보존한다.
 새 호출은 새 초안을 만든다. agent는 기존과 같이 한 번에 요구사항 하나씩 처리한다.
 
 ## AI 실행기 계약
@@ -372,7 +377,13 @@ BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
    무관한 규칙 위반이므로 판정자에게 보내지 않는다. 하네스가 `by: harness`인 qa_error로
    처리하고(brief_quote는 비움) 아래 qa_error 절차를 따른다.
 4. 판정: 실패한 모듈은 Claude가 읽기 전용으로 판정한다. 작업 폴더에는 QA와 같은 파일과
-   실패한 모듈만 있고 구현은 없다. 응답은 summary/question/verdicts(check/verdict/brief_quote/
+   실패한 모듈만 있고 구현은 없다. 컨텍스트에는 실패 검사마다 검사 ID, 요구사항, 모듈 경로,
+   종료 코드와 실패 이유를 넣고, unittest 결과 보고가 있으면 테스트 개수와 깨진 테스트마다
+   테스트 ID, 실패 종류, 예외 타입·메시지, 프로젝트 안에서 예외가 발생한 파일, QA 모듈의 실패
+   줄, 러너가 확정한 경우의 expected/observed를 넣는다. 메시지에 트레이스백이 들어 있으면(예:
+   `RuntimeError(traceback.format_exc())`) 그 메시지는 통째로 빼고 실행 증거에만 남긴다. 원본 stdout·stderr는 트레이스백이 구현
+   소스 줄을 인용하므로 판정자에게 보내지 않고 라운드의 results.json에만 보존한다. 결과 보고가
+   없으면(시간 초과 등) 종료 코드와 이유만 보낸다. 응답은 summary/question/verdicts(check/verdict/brief_quote/
    reason)이며 실패 검사마다 verdict가 정확히 하나다. 판정 근거는 SPEC이 아니라 brief이고,
    implementation_defect와 qa_error의 brief_quote는 공백을 무시하고 BRIEF.md에 있어야 한다.
    어긋나면 invalid_response다. Codex는 판정하지 않는다.
@@ -430,6 +441,14 @@ CLI를 외부 프로세스로 호출하는 인수 테스트로 정상·누락·�
 Codex와 Claude 어댑터는 인자·표준 입력·구조화된 응답·오류 처리를 검증하고,
 역할별 실행 순서, 거절 후 재검증, 질문·보호 파일·입력 변경 중단을 검증한다.
 별도 재고 예제에서 실제 Claude 설계·검토와 Codex 구현 연결을 확인한다. 외부 모델을 사용하는 검사는 기본 테스트 실행에 포함하지 않는다.
+
+릴리스 검증(CHK-RELEASE, `tests/test_release.py`)은 `examples/order_stock`의 brief로 임시 프로젝트를
+만들고 실제 init·auto·검증 CLI 경로를 실행한다. 테스트 대역은 Claude·Codex 프로세스의 응답뿐이고,
+테스트 실행·계약·실행 기록·프롬프트와 응답 파일은 하네스가 만든다. 선행 요구사항부터의 개발
+순서와 도메인별 수정 범위, 도메인 stub에 도달한 초기 Red와 같은 검사의 Green, 결과·주문 상태·
+가용 재고 중 하나를 어긴 구현의 검출, 독립 QA 실행과 판정 호출(구현 소스 줄 없는 판정 프롬프트),
+최종 검토 거절과 중단 후 재개, `depends_on`과 runner가 없는 재고 예제 계약의 unverified → passed
+→ stale 흐름을 확인한다. 모델을 호출하지 않으므로 일반 테스트 실행에 포함한다.
 
 기존 프로젝트의 명세 병합, 다른 언어의 초기 템플릿, 세션 재개, 변경 파일별 영향 분석,
 문서화(wiki) 단계는 v0.5 범위에 포함하지 않는다.

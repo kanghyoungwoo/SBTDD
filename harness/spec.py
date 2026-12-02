@@ -11,7 +11,7 @@ from .guard import check_integrity, plain_path
 from .processes import interrupt_on_term
 from .claude import invoke_claude
 from .core import (HarnessError, fields, fingerprint, input_files, is_text, load_manifest, prepare_environment,
-                   read_settings_file, require, setup_summary, validate_dependencies)
+                   read_settings_file, require, requirement_order, setup_summary, validate_dependencies)
 
 
 SPEC_SCHEMA = {
@@ -417,7 +417,7 @@ def run_init(root, brief_path, timeout_seconds=300, environment_path=None):
         return finish("ready", "scaffold_verified", artifacts=artifacts, fingerprint=current,
                       red_check_ids=sorted(check_ids), requirements=[r["id"] for r in manifest["requirements"]],
                       next_command=[sys.executable, "-B", "-m", "harness", "--root", str(root), "agent",
-                                    "--requirement", manifest["requirements"][0]["id"]])
+                                    "--requirement", requirement_order(manifest["requirements"])[0]["id"]])
     except AgentError as error:
         return finish(error.status, error.reason, message=str(error), **error.details)
     except (ValueError, OSError) as error:

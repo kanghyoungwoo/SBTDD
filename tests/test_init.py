@@ -74,7 +74,7 @@ def order_specification(revised=True):
              "description": "가용 재고가 충분할 때만 수량을 예약해 차감한다"}],
         "scenarios": [
             {"id": "SCN-CONFIRM", "requirement": "REQ-ORDER-CONFIRM", "given": "수량 3인 미확정 주문과 가용 재고 5개가 있다",
-             "when": "주문 확정을 요청한다", "then": "주문이 확정되고 가용 재고는 2개가 된다"},
+             "when": "주문 확정을 요청한다", "then": "확정 결과를 반환하고, 주문은 확정되고, 가용 재고는 2개가 된다"},
             {"id": "SCN-REJECT", "requirement": "REQ-ORDER-CONFIRM", "given": "수량 3인 미확정 주문과 가용 재고 2개가 있다",
              "when": "주문 확정을 요청한다", "then": REJECT_THEN if revised else "예약을 거절한다"},
             {"id": "SCN-RESERVE", "requirement": "REQ-STOCK-RESERVE", "given": "가용 재고가 5개다",
@@ -93,23 +93,27 @@ STOCK_API = ("class Stock:\n    def __init__(self, available):\n        self.ava
              "    def reserve(self, quantity):\n        raise NotImplementedError\n")
 ORDER_API = ("class Order:\n    def __init__(self, quantity):\n        self.quantity = quantity\n        self.confirmed = False\n\n\n"
              "def confirm(order, stock):\n    raise NotImplementedError\n")
-# The scenario test a scaffold writes for SCN-REJECT: the same request, then every result in its Then.
+# The scenario tests a scaffold writes: the scenario's request, then every result its Then states,
+# read through the public API (the returned result, the order's state and the available stock).
+CONFIRM_TEST = ("import unittest\nfrom src.order.api import Order, confirm\nfrom src.stock.api import Stock\n\n\n"
+                "class ConfirmTests(unittest.TestCase):\n    def test_confirmation_reserves_stock(self):\n"
+                "        stock, order = Stock(5), Order(3)\n        result = confirm(order, stock)\n"
+                "        self.assertEqual((result, order.confirmed, stock.available), ('confirmed', True, 2))\n")
 REJECT_TEST = ("import unittest\nfrom src.order.api import Order, confirm\nfrom src.stock.api import Stock\n\n\n"
                "class RejectTests(unittest.TestCase):\n    def test_rejection_keeps_order_and_stock(self):\n"
                "        stock, order = Stock(2), Order(3)\n        result = confirm(order, stock)\n"
                "        self.assertEqual((result, order.confirmed, stock.available), ('rejected', False, 2))\n")
+RESERVE_TEST = ("import unittest\nfrom src.stock.api import Stock\n\n\n"
+                "class ReserveTests(unittest.TestCase):\n    def test_reservation_deducts_stock(self):\n"
+                "        stock = Stock(5)\n"
+                "        self.assertEqual((stock.reserve(3), stock.available), (True, 2))\n")
 
 
 def order_scaffold(root, context, directory, timeout):
     for package, source in (("order", ORDER_API), ("stock", STOCK_API)):
         (root / "src" / package / "api.py").write_text(source, encoding="utf-8")
-    calls = {1: "confirm(Order(3), Stock(5))", 3: "Stock(5).reserve(3)"}
-    for index in (1, 3):
-        (root / "tests" / f"test_scenario_{index:03}.py").write_text(
-            "import unittest\nfrom src.order.api import Order, confirm\nfrom src.stock.api import Stock\n\n\n"
-            f"class ScenarioTests(unittest.TestCase):\n    def test_scenario(self):\n"
-            f"        self.assertTrue({calls[index]})\n", encoding="utf-8")
-    (root / "tests" / "test_scenario_002.py").write_text(REJECT_TEST, encoding="utf-8")
+    for index, test in enumerate((CONFIRM_TEST, REJECT_TEST, RESERVE_TEST), 1):
+        (root / "tests" / f"test_scenario_{index:03}.py").write_text(test, encoding="utf-8")
     return {"outcome": "continue", "summary": "Order and stock stubs", "question": "",
             "red_check_ids": ["CHK-001", "CHK-002", "CHK-003"]}
 

@@ -1,12 +1,17 @@
 import json
+import os
 from pathlib import Path
+import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from harness.agent import AgentError
 from harness.auto import run_auto, validate_judgment, validate_qa
+from harness.claude import invoke_claude as claude_adapter
 from harness.core import load_manifest
 from tests import test_cli, test_roles
 from tests.test_init import spec_review
@@ -64,13 +69,14 @@ def verdict(check, kind, quote=""):
 class FakeAI:
     """Routes every Claude and Codex phase; QA and judge calls must only see the independent workspace."""
 
-    def __init__(self, test, qa=None, judge=None, implementation=BUGGY, review=None, spec=None):
+    def __init__(self, test, qa=None, judge=None, implementation=BUGGY, review=None, spec=None, judge_prompt=False):
         self.test = test
         self.spec = spec or specification()
         self.qa = qa or (lambda slot: GOOD[slot["requirement"]])
         self.judge = judge or (lambda failure: verdict(failure["check"], "implementation_defect", NEGATIVE_QUOTE))
         self.review = review or (lambda context: test_roles.review())
         self.implementation = implementation
+        self.judge_prompt = judge_prompt
         self.calls = []
 
     def phases(self, provider):
@@ -102,7 +108,14 @@ class FakeAI:
             self.test.assertTrue((root / failure["test"]).exists())
         verdicts = [self.judge(failure) for failure in context["failures"]]
         question = "Which behavior is intended?" if any(v["verdict"] == "needs_input" for v in verdicts) else ""
-        return {"summary": "Judged QA failures", "question": question, "verdicts": verdicts}
+        judgment = {"summary": "Judged QA failures", "question": question, "verdicts": verdicts}
+        if not self.judge_prompt:
+            return judgment
+        # The real adapter writes the judge's prompt.txt, schema.json and response.json; only Claude is replaced.
+        envelope = {"type": "result", "subtype": "success", "is_error": False, "structured_output": judgment}
+        with patch("harness.claude.shutil.which", return_value="claude.exe"), \
+                patch("harness.claude.run_process", return_value=json.dumps(envelope)):
+            return claude_adapter(root, context, directory, timeout)
 
     def codex(self, root, context, directory, timeout):
         phase = context["phase"]
@@ -161,8 +174,10 @@ class AutoTests(unittest.TestCase):
                           ("REQ-DOUBLE", "CHK-QA-002", "passed"), ("REQ-VALUE", "final_review", "passed")])
         self.assertEqual(self.verdicts(result), [("CHK-QA-002", "implementation_defect")])
         self.assertEqual(result["qa_rollbacks"], 1)
-        judge = fake.contexts("qa_judge")[0]
-        self.assertIn("6 != -6", judge["failures"][0]["stderr"])
+        judge = fake.contexts("qa_judge")[0]["failures"][0]
+        self.assertNotIn("stderr", judge)
+        self.assertEqual([(o["outcome"], o["expected"], o["observed"]) for o in judge["outcomes"]],
+                         [("failure", "-6", "6")])
         self.assertIn("CHK-QA-002", [f["id"] for f in fake.contexts("implement")[-1]["failures"]])
         checks = self.qa_checks()
         self.assertEqual(sorted(checks), ["CHK-QA-001", "CHK-QA-002"])
@@ -652,6 +667,67 @@ class AutoTests(unittest.TestCase):
         self.assertEqual([(o["exception"], o["file"]) for o in failure["test_outcomes"]],
                          [("TypeError", APP.as_posix())])
 
+    def test_judge_reads_structured_outcomes_not_the_raw_output(self):
+        marker = "IMPLEMENTATION-SOURCE-LINE"
+        raising = RAISES.replace("raise TypeError('negative input')", f"raise TypeError('negative input')  # {marker}")
+        result = self.run_auto(FakeAI(self, implementation=raising, judge_prompt=True), brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("passed", "qa_verified"), result)
+        folder = self.root / ".harness" / "auto-runs" / result["session_id"] / "qa-1"
+        raw = {r["id"]: r for r in json.loads((folder / "results.json").read_text(encoding="utf-8"))}
+        self.assertIn(marker, raw["CHK-QA-002"]["stderr"])  # the traceback quotes the implementation's line
+        prompt = (folder / "judge" / "prompt.txt").read_text(encoding="utf-8")
+        self.assertNotIn(marker, prompt)
+        self.assertNotIn("Traceback", prompt)
+        failure, = json.loads(prompt.partition("\nContext:\n")[2])["failures"]
+        self.assertEqual({key: failure[key] for key in ("check", "requirement", "test", "reason", "exit_code")},
+                         {"check": "CHK-QA-002", "requirement": "REQ-DOUBLE", "test": "qa/test_qa_002.py",
+                          "reason": "exit_code", "exit_code": 1})
+        self.assertEqual((failure["tests"]["run"], failure["tests"]["errors"]), (1, 1))
+        # Everything the verdict needs, and no expected value: the test never reached its assertion.
+        self.assertEqual(failure["outcomes"], [{"test": "test_qa_002.Tests.test_behavior", "outcome": "error",
+                                                "exception": "TypeError", "message": "negative input",
+                                                "file": APP.as_posix(), "line": 5}])
+
+    def test_judge_never_sees_a_traceback_inside_an_exception_message(self):
+        marker = "WRAPPED-SOURCE-LINE"
+        # The domain wraps a lower exception in RuntimeError(traceback.format_exc()), so the message itself quotes the
+        # commented source line and the project's absolute path. Scenario checks never pass a negative; QA does.
+        wrapping = ("import traceback\n\n\ndef value():\n    return 2\n\n\ndef double(x):\n    try:\n"
+                    f"        if x < 0:\n            {{}}['negative']  # {marker}\n"
+                    "    except KeyError:\n        raise RuntimeError(traceback.format_exc())\n    return x * 2\n")
+        result = self.run_auto(FakeAI(self, implementation=wrapping, judge_prompt=True), brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("passed", "qa_verified"), result)
+        folder = self.root / ".harness" / "auto-runs" / result["session_id"] / "qa-1"
+        raw = {r["id"]: r for r in json.loads((folder / "results.json").read_text(encoding="utf-8"))}["CHK-QA-002"]
+        roots = {form.casefold() for path in (self.root, self.root.resolve()) for form in (str(path), path.as_posix())}
+        # The evidence keeps everything: the raw traceback and the runner's full message.
+        self.assertIn(marker, raw["stderr"])
+        self.assertTrue(any(root in raw["stderr"].casefold() for root in roots), raw["stderr"])
+        self.assertIn(marker, raw["test_outcomes"][0]["message"])
+
+        # Compare decoded strings: in the prompt's JSON text a Windows path is escaped and would never match.
+        context = json.loads((folder / "judge" / "prompt.txt").read_text(encoding="utf-8").partition("\nContext:\n")[2])
+
+        def strings(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    yield key
+                    yield from strings(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from strings(item)
+            elif isinstance(value, str):
+                yield value
+
+        texts = list(strings(context))
+        self.assertEqual([text for text in texts if marker in text], [], "the judge input quotes the implementation line")
+        self.assertEqual([text for text in texts if "Traceback" in text], [])
+        self.assertEqual([text for text in texts if any(root in text.casefold() for root in roots)], [])
+        failure, = context["failures"]
+        self.assertEqual((failure["check"], failure["reason"], failure["tests"]["errors"]), ("CHK-QA-002", "exit_code", 1))
+        self.assertEqual(failure["outcomes"], [{"test": "test_qa_002.Tests.test_behavior", "outcome": "error",
+                                                "exception": "RuntimeError", "file": APP.as_posix(), "line": 5}])
+
     def test_generated_check_red_needs_behavior_failure_not_import_error(self):
         self.assertEqual(self.run_auto(FakeAI(self, implementation=FIXED),
                                        brief_path=self.brief)["reason"], "qa_verified")
@@ -688,7 +764,7 @@ class AutoTests(unittest.TestCase):
             return GOOD[slot["requirement"]]
 
         def judge(failure):
-            if failure["check"] == "CHK-QA-001" and "!= 3" in failure["stderr"]:
+            if failure["check"] == "CHK-QA-001" and failure["outcomes"][0].get("expected") == "3":
                 return verdict(failure["check"], "qa_error", VALUE_QUOTE)
             quote = VALUE_QUOTE if failure["check"] == "CHK-QA-001" else NEGATIVE_QUOTE
             return verdict(failure["check"], "implementation_defect", quote)
@@ -771,6 +847,45 @@ class AutoContractTests(unittest.TestCase):
                 self.assertEqual(behavioral_red(check(*outcomes), domain), general)
                 self.assertEqual(behavioral_red(check(*outcomes), domain, judged_defect=True), judged)
         self.assertTrue(behavioral_red({"status": "failed"}, domain))
+
+    def test_runner_states_expected_and_observed_only_from_a_literal(self):
+        from harness.core import execute_check
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        for name, text in {"src/app.py": "def value():\n    return 2\n\n\ndef broken():\n    raise KeyError('missing')\n",
+                           "tests/test_mixed.py": (
+                               "import unittest\nfrom src.app import broken, value\n\nEXPECTED = 3\n\n\n"
+                               "class MixedTests(unittest.TestCase):\n"
+                               "    def test_literal_second(self):\n        self.assertEqual(value(), 3)\n\n"
+                               "    def test_literal_first(self):\n        self.assertEqual(-6, value() * -2)\n\n"
+                               "    def test_named_expectation(self):\n        self.assertEqual(value(), EXPECTED)\n\n"
+                               "    def test_error(self):\n        broken()\n")}.items():
+            (root / name).parent.mkdir(exist_ok=True)
+            (root / name).write_text(text, encoding="utf-8")
+        arguments = ["discover", "-s", "tests", "-p", "test_mixed.py"]
+        result = execute_check(root, {"id": "CHK-MIXED", "runner": "unittest",
+                                      "command": ["{python}", "-B", "-m", "unittest", *arguments]})
+        failure = {"outcome": "failure", "exception": "AssertionError", "file": "tests/test_mixed.py"}
+        self.assertEqual({o["test"].rsplit(".", 1)[-1]: o for o in result["test_outcomes"]}, {
+            "test_literal_second": {"test": "test_mixed.MixedTests.test_literal_second", **failure,
+                                    "message": "2 != 3", "line": 9, "expected": "3", "observed": "2"},
+            "test_literal_first": {"test": "test_mixed.MixedTests.test_literal_first", **failure,
+                                   "message": "-6 != -4", "line": 12, "expected": "-6", "observed": "-4"},
+            # Neither argument is a literal, so the runner does not decide which one was expected.
+            "test_named_expectation": {"test": "test_mixed.MixedTests.test_named_expectation", **failure,
+                                       "message": "2 != 3", "line": 15},
+            "test_error": {"test": "test_mixed.MixedTests.test_error", "outcome": "error", "exception": "KeyError",
+                           "message": "'missing'", "file": "src/app.py", "line": 18}})
+        # The runner only observes: the output is the one plain unittest prints.
+        plain = subprocess.run([sys.executable, "-B", "-m", "unittest", *arguments], cwd=root, capture_output=True,
+                               text=True, encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+
+        def untimed(text):
+            return re.sub(r"(Ran \d+ tests?) in [\d.]+s", r"\1", text)
+
+        self.assertEqual((result["exit_code"], result["stdout"], untimed(result["stderr"])),
+                         (plain.returncode, plain.stdout, untimed(plain.stderr)))
 
     def test_validators_reject_inconsistent_responses(self):
         judgment = {"summary": "Judged", "question": "", "verdicts": [verdict("CHK-QA-001", "qa_error", VALUE_QUOTE)]}
