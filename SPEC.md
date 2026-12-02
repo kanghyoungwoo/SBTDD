@@ -195,7 +195,8 @@ python -m harness [--root PROJECT] agent [--requirement ID]
    runner가 unittest인 검사는 실패한 테스트가 하나 이상이고, 그 모두가 단정 실패이거나
    선택한 요구사항의 code_paths에서 발생한 NotImplementedError여야 Red다. 테스트 로딩·import
    오류와 그 밖의 예외(누락된 의존성, 테스트 코드의 오류 등)는 Red 증거가 아니다.
-   예외: auto가 implementation_defect로 판정된 QA 검사로 롤백할 때, 그 QA 검사에서는
+   예외: auto가 implementation_defect로 판정된 QA 검사로 롤백하거나, 재개할 때 그 판정을
+   복원한 경우(auto 1단계), 그 QA 검사에서는
    code_paths에서 발생한 예외(마지막 traceback 위치 기준)를 타입과 관계없이 Red로 인정한다.
    판정자의 결함 판정이 동작 근거를 대신하기 때문이다. 로딩 오류와 code_paths 밖의 예외는
    여전히 Red가 아니며, 이 때문에 멈추면 red_not_observed 메시지에 QA는 구현 결함으로
@@ -340,8 +341,14 @@ BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
    - needs_input: 질문과 함께 needs_input(qa_question)으로 중단한다.
    - qa_error: 모듈을 `discarded/`에 보존하고 삭제한 뒤, 이전 내용과 판정을 다음 QA 작성에
      전달한다. 같은 검사가 한 실행에서 두 번 qa_error면 needs_input(qa_rejected)이다.
-   - implementation_defect: 검사를 계약에 등록한 뒤 해당 요구사항의 agent를 다시 실행한다.
-     롤백 라운드는 --max-attempts까지이며 넘으면 failed(qa_rollback_limit)다.
+   - implementation_defect: 판정을 run.json의 qa_defects(check/requirement/test/
+     module_sha256/recorded_at)에 먼저 저장하고, 검사를 계약에 등록한 뒤 해당 요구사항의 agent를
+     다시 실행한다. 롤백 라운드는 --max-attempts까지이며 넘으면 failed(qa_rollback_limit)다.
+     재실행 시 1단계에서 개발하는 요구사항에는, 이전 auto 실행이 저장한 결함 판정 가운데 다음
+     조건을 모두 만족하는 것을 재판정 없이 복원해 같은 Red 예외를 적용한다. 그 QA 검사가 아직
+     계약에 등록되어 있고, 모듈의 sha256이 판정 당시와 같으며, 판정 이후 그 요구사항의 agent
+     실행이 passed로 끝난 적이 없어야 한다. 모듈이 바뀌었으면 복원하지 않고 일반 Red 기준을
+     적용한다.
 5. 모든 요구사항에 QA 검사가 등록되면 전체 검사를 실행한다. passed가 아니면
    failed(final_verification)다. passed면 그 검사 기록의 fingerprint_after를 최종 지문 F로 정한다.
 6. 승인 확정: claude-codex 흐름에서 요구사항마다 최신 agent 실행을 확인한다. 승인 상태이고

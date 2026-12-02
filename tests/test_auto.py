@@ -288,7 +288,7 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(result["project_status"], "stale")
         self.assertEqual(resumed.calls, [])
 
-    def test_interruption_right_after_defect_registration_requires_approval(self):
+    def interrupt_after_defect_registration(self, fake):
         from harness import auto
         develop = auto.run_agent
 
@@ -298,9 +298,34 @@ class AutoTests(unittest.TestCase):
             return develop(root, manifest, *args, **kwargs)
 
         with patch("harness.auto.run_agent", side_effect=interrupted):
-            result = self.run_auto(FakeAI(self), brief_path=self.brief)
+            result = self.run_auto(fake, brief_path=self.brief)
         self.assertEqual(result["reason"], "interrupted")
         self.assertIn("CHK-QA-002", self.qa_checks())
+        self.assertEqual(self.verdicts(result), [("CHK-QA-002", "implementation_defect")])
+
+    def test_resume_after_defect_registration_repairs_without_rejudging(self):
+        self.interrupt_after_defect_registration(FakeAI(self, implementation=RAISES))
+        resumed = FakeAI(self)
+        result = self.run_auto(resumed)
+        self.assertEqual((result["status"], result["reason"]), ("passed", "qa_verified"), result)
+        self.assertNotIn("qa_judge", resumed.phases("claude"))
+        self.assertNotIn("qa", resumed.phases("claude"))
+        self.assertEqual([(r["id"], r["cause"], r["status"]) for r in result["requirements"][:2]],
+                         [("REQ-VALUE", "development", "already_completed"),
+                          ("REQ-DOUBLE", "development", "passed")])
+        self.assertEqual((self.root / APP).read_text(encoding="utf-8"), FIXED)
+
+    def test_resume_does_not_restore_a_defect_for_a_changed_qa_module(self):
+        self.interrupt_after_defect_registration(FakeAI(self, implementation=RAISES))
+        module = self.root / "qa" / "test_qa_002.py"
+        module.write_text(module.read_text(encoding="utf-8") + "# edited after the judgment\n", encoding="utf-8")
+        result = self.run_auto(FakeAI(self))
+        self.assertEqual((result["status"], result["reason"], result["requirement"]),
+                         ("needs_input", "red_not_observed", "REQ-DOUBLE"))
+        self.assertNotIn("QA judged", result["message"])
+
+    def test_interruption_right_after_defect_registration_requires_approval(self):
+        self.interrupt_after_defect_registration(FakeAI(self))
         (self.root / APP).write_text(FIXED, encoding="utf-8")  # fixed outside the harness
 
         resumed = FakeAI(self)

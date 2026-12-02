@@ -1,6 +1,7 @@
 """Run a brief through init, every requirement, independent QA and a read-only judgment."""
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import re
 import shutil
@@ -157,6 +158,28 @@ def approved(record, use_claude):
             and (not use_claude or record.get("review_status") == "approved"))
 
 
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def unresolved_defects(root, manifest, requirement):
+    """QA checks judged implementation_defect for the requirement by an earlier auto run that are still
+    registered, whose module is byte-identical to the judged one, and that no later agent run resolved."""
+    runs = (json.loads(path.read_text(encoding="utf-8"))
+            for path in (root / ".harness" / "agent-runs").glob("*/run.json"))
+    resolved = max((run["started_at"] for run in runs
+                    if run.get("requirement") == requirement and run.get("status") == "passed"), default="")
+    registered = {check["id"] for check in manifest["checks"] if check["kind"] == "qa"}
+    defects = {}
+    for path in sorted((root / ".harness" / "auto-runs").glob("*/run.json")):
+        for defect in json.loads(path.read_text(encoding="utf-8")).get("qa_defects", []):
+            if defect["requirement"] == requirement and defect["recorded_at"] > resolved:
+                defects[defect["check"]] = defect
+    return tuple(sorted(check for check, defect in defects.items() if check in registered
+                        and (root / defect["test"]).is_file()
+                        and digest(root / defect["test"]) == defect["module_sha256"]))
+
+
 def integrity_reason(result):
     tests = result.get("tests")
     if tests is None:
@@ -189,7 +212,8 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
     report = {"schema_version": 1, "command": "auto", "session_id": session_id,
               "project_root": str(root), "record": (directory / "run.json").relative_to(root).as_posix(),
               "started_at": started.isoformat(), "status": "running", "init_record": init and init["record"],
-              "requirements": [], "qa_rounds": [], "qa_rollbacks": 0, "project_status": "unverified"}
+              "requirements": [], "qa_rounds": [], "qa_rollbacks": 0, "qa_defects": [],
+              "project_status": "unverified"}
 
     def save():
         write_json(directory / "run.json", report)
@@ -275,7 +299,8 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                 report["requirements"].append({"id": requirement["id"], "cause": "development",
                                                "status": "already_completed"})
                 continue
-            result = develop(requirement["id"], "development", latest.get(requirement["id"]))
+            result = develop(requirement["id"], "development", latest.get(requirement["id"]),
+                             qa_defects=unresolved_defects(root, manifest, requirement["id"]))
             if result["status"] != "passed":
                 return finish(result["status"], result["reason"], requirement=requirement["id"], **details(result))
 
@@ -387,6 +412,12 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                     return finish("failed", "qa_rollback_limit",
                                   message=f"QA still found implementation defects after {max_attempts} rollbacks.")
                 report["qa_rollbacks"] += 1
+                # Saved before registration, so a rerun can restore the judgment after an interruption.
+                recorded = datetime.now(timezone.utc).isoformat()
+                report["qa_defects"].extend({"check": slot(r)[0], "requirement": r["id"], "test": slot(r)[1],
+                                             "module_sha256": digest(root / slot(r)[1]), "recorded_at": recorded}
+                                            for r in defects)
+                save()
                 register(defects)
                 save()
                 for requirement in defects:
