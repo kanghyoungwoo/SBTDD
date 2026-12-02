@@ -11,7 +11,7 @@ from .guard import check_integrity, plain_path
 from .processes import interrupt_on_term
 from .claude import invoke_claude
 from .core import (HarnessError, fields, fingerprint, input_files, is_text, load_manifest, prepare_environment,
-                   read_settings_file, require, setup_summary)
+                   read_settings_file, require, setup_summary, validate_dependencies)
 
 
 SPEC_SCHEMA = {
@@ -25,7 +25,8 @@ SPEC_SCHEMA = {
             "required": ["id", "description", "code_paths"], "additionalProperties": False,
         }},
         "requirements": {"type": "array", "items": {
-            "type": "object", "properties": {key: {"type": "string"} for key in ("id", "domain", "description")},
+            "type": "object", "properties": {**{key: {"type": "string"} for key in ("id", "domain", "description")},
+                                             "depends_on": {"type": "array", "items": {"type": "string"}}},
             "required": ["id", "domain", "description"], "additionalProperties": False,
         }},
         "scenarios": {"type": "array", "items": {
@@ -49,6 +50,11 @@ First divide the problem into bounded contexts (domains) with DOM-... IDs. Each 
 more packages under src/ listed as code_paths (for example src/inventory); domains never share or
 nest paths. Use a single domain when the brief describes one coherent capability; do not split
 artificially. Assign every requirement to exactly one domain through its domain field.
+When a requirement can only be built on another requirement's behavior (for example confirming an
+order needs stock reservation), list those REQ IDs in its optional depends_on; the harness develops
+them first. Omit depends_on otherwise, and never reference the requirement itself or form a cycle.
+Dependencies order development only: each domain still changes only its own code_paths and uses
+other domains through their public APIs.
 Design a minimal public API inside each domain package (for example src.inventory.api), naming
 signatures, state if needed, return values, error behavior, caller preconditions and exclusions
 explicitly in the design Markdown. APIs that read or write files take the path as a parameter so
@@ -95,6 +101,8 @@ rendered in this directory as SPEC.md and harness.json. Check that:
   and internal organization are the designer's choice);
 - domains follow real boundaries in the brief without artificial splits, and each requirement
   belongs to the right domain;
+- depends_on lists only real prerequisites (a requirement that cannot be built before another),
+  references existing requirements and forms no cycle;
 - the design states the public API, error behavior and a glossary consistent with the brief.
 Approve when there are no actionable problems; do not block on style or speculative enhancements.
 For changes_requested give concrete findings: target (an ID such as REQ-..., SCN-..., DOM-..., or
@@ -126,10 +134,12 @@ def validate_spec(value):
             require(isinstance(value[key], list), f"{key} must be an array")
             required = set(SPEC_SCHEMA["properties"][key]["items"]["required"])
             for item in value[key]:
-                fields(item, required, set(), key)
-                require(all(is_text(v) for v in item.values()), f"Empty {key} field")
+                fields(item, required, {"depends_on"} if key == "requirements" else set(), key)
+                require(all(is_text(item[name]) for name in required), f"Empty {key} field")
                 prefix = "REQ-" if key == "requirements" else "SCN-"
                 require(item["id"].startswith(prefix), f"{key} ID must start with {prefix}")
+        # An empty list means no prerequisites; the contract omits it.
+        validate_dependencies([{k: v for k, v in r.items() if k != "depends_on" or v} for r in value["requirements"]])
         if value["outcome"] == "needs_input":
             require(is_text(value["question"]), "Missing spec question")
         else:
@@ -168,7 +178,9 @@ def make_manifest(spec, settings=None):
     manifest = {
         "version": 1, "inputs": ["BRIEF.md", "SPEC.md", "src", "tests"],
         "agent": {"workflow": "claude-codex", "code_paths": ["src"], "test_paths": ["tests"]},
-        "domains": spec["domains"], "requirements": spec["requirements"], "scenarios": spec["scenarios"],
+        "domains": spec["domains"],
+        "requirements": [{k: v for k, v in r.items() if k != "depends_on" or v} for r in spec["requirements"]],
+        "scenarios": spec["scenarios"],
         "checks": [{"id": f"CHK-{i:03}", "kind": "acceptance", "scenarios": [scenario["id"]], "runner": "unittest",
                     "command": ["{python}", "-B", "-m", "unittest", "discover", "-s", "tests",
                                 "-p", f"test_scenario_{i:03}.py"]}
@@ -191,6 +203,8 @@ def render_spec(spec):
     lines.extend(["## 요구사항", ""])
     for requirement in spec["requirements"]:
         lines.extend([f"### {requirement['id']} → {requirement['domain']}", "", requirement["description"], ""])
+        if requirement.get("depends_on"):
+            lines.extend(["- 선행 요구사항: " + ", ".join(requirement["depends_on"]), ""])
     lines.extend(["## 비즈니스 시나리오", ""])
     for scenario in spec["scenarios"]:
         lines.extend([f"### {scenario['id']} → {scenario['requirement']}", "",

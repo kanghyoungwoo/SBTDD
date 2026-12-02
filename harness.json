@@ -46,11 +46,13 @@
     {"id": "SCN-INIT-HANDOFF", "requirement": "REQ-INIT", "given": "ready인 신규 프로젝트가 있다", "when": "agent를 실행한다", "then": "기존 Claude 설계·Codex 구현·CLI 검증·Claude 검토 흐름으로 완료한다"},
     {"id": "SCN-DOMAIN-TRACE", "requirement": "REQ-DOMAINS", "given": "계약에 domains가 있다", "when": "계약을 검사한다", "then": "도메인 누락·미지 참조·빈 도메인·겹치거나 agent 범위 밖인 경로를 거부하고 domains가 없는 계약은 유지한다"},
     {"id": "SCN-DOMAIN-SCOPE", "requirement": "REQ-DOMAINS", "given": "선택한 요구사항이 도메인에 속한다", "when": "agent를 실행한다", "then": "Codex 구현과 Claude 수정 요청을 그 도메인의 code_paths로 제한하고 벗어나면 중단한다"},
+    {"id": "SCN-DOMAIN-DEPENDENCY", "requirement": "REQ-DOMAINS", "given": "요구사항에 depends_on이 있다", "when": "명세나 계약을 검사한다", "then": "없는 ID·자기 참조·중복·순환 참조를 개발 전에 거부하고 빈 목록은 계약에서 생략하며 필드가 없는 계약은 그대로 유효하다"},
     {"id": "SCN-SPEC-REVIEW-LOOP", "requirement": "REQ-SPEC-REVIEW", "given": "Codex 검수가 명세 수정을 요청한다", "when": "init을 진행한다", "then": "Claude가 지적을 받아 명세를 다시 쓰고 승인된 명세로만 scaffold를 만든다"},
     {"id": "SCN-SPEC-REVIEW-STOP", "requirement": "REQ-SPEC-REVIEW", "given": "검수가 한도까지 거절하거나 질문하거나 초안을 수정한다", "when": "init을 진행한다", "then": "scaffold 전에 spec_rejected·질문·scope_changed로 중단하고 프로젝트를 배치하지 않는다"},
     {"id": "SCN-AUTO-FLOW", "requirement": "REQ-AUTO", "given": "brief가 있는 빈 프로젝트다", "when": "auto를 실행한다", "then": "명세 검수·전체 요구사항 개발·구현을 보지 않는 QA를 거쳐 판정된 결함을 롤백으로 고치고 최종 검증으로 완료한다"},
     {"id": "SCN-AUTO-JUDGE", "requirement": "REQ-AUTO", "given": "독립 QA 테스트가 실패했다", "when": "판정을 처리한다", "then": "brief 인용이 확인된 판정만 받아들이고 QA 오류는 기록과 함께 폐기 후 다시 쓰며 brief 모호는 질문으로 멈추고 판정자 사본이 실행한 버전과 다르면 판정 전에, 판정이 다룬 버전과 달라진 모듈이 하나라도 있으면 그 라운드의 모듈을 폐기·등록하지 않고 inputs_changed로 멈춘다"},
     {"id": "SCN-AUTO-LIMITS", "requirement": "REQ-AUTO", "given": "같은 QA 오류가 반복되거나 롤백 한도를 넘거나 QA가 파일을 바꾼다", "when": "auto를 진행하거나 다시 실행한다", "then": "qa_rejected·qa_rollback_limit·inputs_changed로 멈추고 다시 실행하면 완료된 요구사항을 건너뛰고 판정부터 이어간다"},
+    {"id": "SCN-AUTO-ORDER", "requirement": "REQ-AUTO", "given": "계약에 의존하는 요구사항이 선행 요구사항보다 먼저 적혀 있거나 진행 중에 요구사항 배열 순서가 바뀐다", "when": "auto를 실행하거나 재개한다", "then": "선행 요구사항부터 각자의 도메인 범위로 개발하고 의존 없는 항목은 계약 순서를 지키며 등록되었거나 판정을 기다리는 QA는 원래 요구사항과 ID에 연결된 채 실행·판정한다"},
     {"id": "SCN-AUTO-TEST-OUTCOMES", "requirement": "REQ-AUTO", "given": "하네스가 만든 unittest 검사가 비어 있거나 skip·expectedFailure를 포함하거나 import 오류나 구현 내부 예외로 실패한다", "when": "QA를 등록하거나 구현 전 Red를 확인한다", "then": "종료 코드와 관계없이 그 QA는 판정자 없이 다시 쓰고 import 오류는 판정자에게 보내며 Red는 단정 실패와 도메인 stub의 NotImplementedError만 인정하되 구현 결함으로 판정된 QA는 도메인 코드의 예외도 인정하며 중단 후 재개해도 같은 모듈·같은 검사 정의의 미해결 판정만 재판정 없이 복원하고 runner가 없는 명령은 종료 코드로 판정한다"},
     {"id": "SCN-AUTO-APPROVAL", "requirement": "REQ-AUTO", "given": "최신 agent 기록이 거절·중단이거나 승인 이후 지문이 바뀌었다", "when": "auto를 다시 실행하거나 최종화한다", "then": "과거 승인 대신 재개발하거나 최종 지문에 대한 읽기 전용 검토로 승인받아야 qa_verified이고 같은 입력의 재실행은 모델을 호출하지 않는다"},
     {"id": "SCN-OUTPUT-ALLOW", "requirement": "REQ-OUTPUTS", "given": "테스트나 코드가 임시 폴더 또는 선언한 outputs에 파일을 쓴다", "when": "agent나 auto QA를 실행한다", "then": "범위 위반으로 보지 않고 변경 목록에도 넣지 않는다"},
@@ -103,7 +105,7 @@
     {"id": "CHK-AGENT", "kind": "acceptance", "scenarios": ["SCN-AGENT-SELECT", "SCN-AGENT-CYCLE", "SCN-AGENT-SCOPE", "SCN-AGENT-RETRY", "SCN-AGENT-QUESTION", "SCN-AGENT-REGRESSION", "SCN-AGENT-PROTOCOL"], "timeout_seconds": 180, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_agent"]},
     {"id": "CHK-ROLES", "kind": "acceptance", "scenarios": ["SCN-ROLES-CYCLE", "SCN-ROLES-REVIEW", "SCN-ROLES-EVIDENCE", "SCN-ROLES-BOUNDARY", "SCN-ROLES-GREEN", "SCN-ROLES-PROTOCOL"], "timeout_seconds": 180, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_roles"]},
     {"id": "CHK-INIT", "kind": "acceptance", "scenarios": ["SCN-INIT-GENERATE", "SCN-INIT-RED", "SCN-INIT-PRESERVE", "SCN-INIT-QUESTION", "SCN-INIT-HANDOFF"], "timeout_seconds": 180, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_init"]},
-    {"id": "CHK-DOMAINS", "kind": "acceptance", "scenarios": ["SCN-DOMAIN-TRACE", "SCN-DOMAIN-SCOPE"], "timeout_seconds": 120, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_domains"]},
+    {"id": "CHK-DOMAINS", "kind": "acceptance", "scenarios": ["SCN-DOMAIN-TRACE", "SCN-DOMAIN-SCOPE", "SCN-DOMAIN-DEPENDENCY"], "timeout_seconds": 120, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_domains"]},
     {
       "id": "CHK-SPEC-REVIEW", "kind": "acceptance", "scenarios": ["SCN-SPEC-REVIEW-LOOP", "SCN-SPEC-REVIEW-STOP"],
       "timeout_seconds": 180,
@@ -115,7 +117,7 @@
         "tests.test_init.InitTests.test_codex_spec_review_is_read_only",
         "tests.test_init.InitTests.test_spec_review_schema_rejects_inconsistent_verdicts"]
     },
-    {"id": "CHK-AUTO", "kind": "acceptance", "scenarios": ["SCN-AUTO-FLOW", "SCN-AUTO-JUDGE", "SCN-AUTO-LIMITS", "SCN-AUTO-APPROVAL", "SCN-AUTO-TEST-OUTCOMES"], "timeout_seconds": 600, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_auto"]},
+    {"id": "CHK-AUTO", "kind": "acceptance", "scenarios": ["SCN-AUTO-FLOW", "SCN-AUTO-JUDGE", "SCN-AUTO-LIMITS", "SCN-AUTO-APPROVAL", "SCN-AUTO-TEST-OUTCOMES", "SCN-AUTO-ORDER"], "timeout_seconds": 600, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_auto"]},
     {"id": "CHK-OUTPUTS", "kind": "acceptance", "scenarios": ["SCN-OUTPUT-ALLOW", "SCN-OUTPUT-PROTECT"], "timeout_seconds": 300, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_outputs"]},
     {"id": "CHK-ENVIRONMENT", "kind": "acceptance", "scenarios": ["SCN-ENV-SESSION", "SCN-ENV-DRIFT"], "timeout_seconds": 300, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_environment"]}
   ]

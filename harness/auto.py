@@ -10,7 +10,7 @@ import uuid
 from .agent import AgentError, current_state, guarded_invoke, latest_attempts, run_agent, verification_cli, write_json
 from .claude import invoke_claude
 from .core import (HarnessError, environment_python, execute_check, fields, fingerprint, is_output, is_text, load_manifest,
-                   prepare_environment, require, setup_summary)
+                   prepare_environment, require, requirement_order, setup_summary)
 from .guard import changed_paths, check_integrity, mark_integrity_violation, plain_path, tree_snapshot
 from .processes import interrupt_on_term
 from .spec import run_init
@@ -185,6 +185,40 @@ def unresolved_defects(root, manifest, requirement):
                         and same_file(root / defect["test"], defect["module_sha256"])))
 
 
+QA_ID = re.compile(r"CHK-QA-(\d{3,})")
+
+
+def qa_slots(root, manifest):
+    """Pins every requirement to one QA check ID and module path, independent of the contract's order.
+    A registered qa check belongs to the requirement of its scenarios and keeps its ID and file. A module
+    written but not registered yet keeps the owner that its auto run recorded in qa_slots. Any other
+    requirement takes its position in the requirements array, as before, or else the smallest free number."""
+    ids = [r["id"] for r in manifest["requirements"]]
+    requirement_of = {s["id"]: s["requirement"] for s in manifest["scenarios"]}
+    numbers, taken = {}, set()
+    for check in manifest["checks"]:
+        match = QA_ID.fullmatch(check["id"])
+        if check["kind"] == "qa" and match:
+            taken.add(int(match.group(1)))
+            for owner in sorted({requirement_of[s] for s in check["scenarios"]}):
+                numbers.setdefault(owner, int(match.group(1)))
+    recorded = {}
+    for path in sorted((root / ".harness" / "auto-runs").glob("*/run.json")):
+        recorded.update(json.loads(path.read_text(encoding="utf-8")).get("qa_slots", {}))
+    candidates = [(requirement, QA_ID.fullmatch(recorded.get(requirement, ""))) for requirement in ids]
+    candidates = [*((r, int(m.group(1))) for r, m in candidates if m), *((r, i) for i, r in enumerate(ids, 1))]
+    for requirement, number in candidates:
+        if requirement not in numbers and number not in taken:
+            numbers[requirement] = number
+            taken.add(number)
+    for requirement in ids:
+        if requirement not in numbers:
+            numbers[requirement] = next(n for n in range(1, len(taken) + 2) if n not in taken)
+            taken.add(numbers[requirement])
+    return {requirement: (f"CHK-QA-{numbers[requirement]:03}", f"qa/test_qa_{numbers[requirement]:03}.py")
+            for requirement in ids}
+
+
 def integrity_reason(result):
     tests = result.get("tests")
     if tests is None:
@@ -217,7 +251,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
     report = {"schema_version": 1, "command": "auto", "session_id": session_id,
               "project_root": str(root), "record": (directory / "run.json").relative_to(root).as_posix(),
               "started_at": started.isoformat(), "status": "running", "init_record": init and init["record"],
-              "requirements": [], "qa_rounds": [], "qa_rollbacks": 0, "qa_defects": [],
+              "requirements": [], "qa_rounds": [], "qa_slots": {}, "qa_rollbacks": 0, "qa_defects": [],
               "project_status": "unverified"}
 
     def save():
@@ -238,8 +272,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         return result
 
     def slot(requirement):
-        number = f"{[r['id'] for r in requirements].index(requirement['id']) + 1:03}"
-        return f"CHK-QA-{number}", f"qa/test_qa_{number}.py"
+        return pinned[requirement["id"]]
 
     def qa_check(manifest, requirement):
         check_id, path = slot(requirement)
@@ -286,6 +319,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         brief = (root / "BRIEF.md").read_text(encoding="utf-8-sig")
         manifest = load_manifest(root)
         requirements = manifest["requirements"]
+        pinned = qa_slots(root, manifest)
         if "environment" in manifest:
             # One fresh environment per auto session; the agent runs below reuse it.
             setup = prepare_environment(root, manifest["environment"])
@@ -298,9 +332,11 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         use_claude = manifest["agent"].get("workflow", "codex") == "claude-codex"
         state = current_state(manifest, verification_cli(root, manifest, "run"))
         latest = latest_attempts(root)
-        for requirement, status in zip(requirements, state["requirements"]):
+        statuses = {status["id"]: status["status"] for status in state["requirements"]}
+        # Prerequisites first; the contract array and the QA slots keep their order.
+        for requirement in requirement_order(requirements):
             # A stale approval needs only a review, which waits for the final fingerprint below.
-            if status["status"] == "passed" and approved(latest.get(requirement["id"]), use_claude):
+            if statuses[requirement["id"]] == "passed" and approved(latest.get(requirement["id"]), use_claude):
                 report["requirements"].append({"id": requirement["id"], "cause": "development",
                                                "status": "already_completed"})
                 continue
@@ -334,6 +370,9 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                 if written != sorted(r["id"] for r in missing):
                     raise AgentError("invalid_response", f"QA must return one module for each of "
                                      f"{sorted(r['id'] for r in missing)}; got {written}.")
+                # Recorded before the modules exist, so a resumed run judges each one for the same requirement.
+                report["qa_slots"].update({r["id"]: slot(r)[0] for r in missing})
+                save()
                 (root / "qa").mkdir(exist_ok=True)
                 for test in response["tests"]:
                     target = root / slot(next(r for r in missing if r["id"] == test["requirement"]))[1]

@@ -144,6 +144,44 @@ def is_output(manifest, name):
     return any(fnmatchcase(candidate, pattern) for candidate in candidates for pattern in manifest.get("outputs", []))
 
 
+def validate_dependencies(requirements):
+    """depends_on lists other requirements that must be developed first; it never forms a cycle."""
+    known = {r["id"] for r in requirements}
+    for requirement in requirements:
+        if "depends_on" not in requirement:
+            continue
+        label = f"{requirement['id']}.depends_on"
+        text_list(requirement["depends_on"], label)
+        require(len(set(requirement["depends_on"])) == len(requirement["depends_on"]), f"{label}: duplicate requirement")
+        for target in requirement["depends_on"]:
+            require(target != requirement["id"], f"{label}: a requirement cannot depend on itself")
+            require(target in known, f"{label}: unknown requirement {target}")
+    links = {r["id"]: r.get("depends_on", []) for r in requirements}
+    finished = set()
+
+    def visit(current, path):
+        if current in finished:
+            return
+        if current in path:
+            raise HarnessError("requirement depends_on cycle: " + " -> ".join(path[path.index(current):] + [current]))
+        for target in links[current]:
+            visit(target, path + [current])
+        finished.add(current)
+
+    for requirement in requirements:
+        visit(requirement["id"], [])
+
+
+def requirement_order(requirements):
+    """Development order: prerequisites first; requirements that do not depend on each other keep contract order."""
+    order, done = [], set()
+    while len(order) < len(requirements):
+        ready = next(r for r in requirements if r["id"] not in done and set(r.get("depends_on", [])) <= done)
+        order.append(ready)
+        done.add(ready["id"])
+    return order
+
+
 def load_manifest(root):
     data = read_json(root / "harness.json")
     fields(data, {"version", "inputs", "requirements", "scenarios", "checks"},
@@ -156,7 +194,7 @@ def load_manifest(root):
     text_list(data["inputs"], "inputs")
     definitions = {
         "domains": ({"id", "description", "code_paths"}, set()),
-        "requirements": ({"id", "description"}, {"domain"}),
+        "requirements": ({"id", "description"}, {"domain", "depends_on"}),
         "scenarios": ({"id", "requirement", "given", "when", "then"}, set()),
         "checks": ({"id", "kind", "scenarios", "command"}, {"timeout_seconds", "runner"}),
     }
@@ -203,7 +241,8 @@ def load_manifest(root):
     for domain in data.get("domains", []):
         require(any(r.get("domain") == domain["id"] for r in data["requirements"]),
                 f"{domain['id']}: no requirements")
-    inputs = [root / value for value in data["inputs"]]
+    validate_dependencies(data["requirements"])
+    inputs =[root / value for value in data["inputs"]]
 
     def scope_paths(values, label):
         text_list(values, label)

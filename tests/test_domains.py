@@ -2,8 +2,10 @@ import json
 import unittest
 from unittest.mock import patch
 
-from tests import test_agent, test_cli, test_roles
-from harness.agent import run_agent
+from tests import test_agent, test_auto, test_cli, test_roles
+from harness.agent import AgentError, run_agent
+from harness.core import requirement_order
+from harness.spec import make_manifest, render_spec, validate_spec
 
 
 class DomainContractTests(unittest.TestCase):
@@ -64,6 +66,59 @@ class DomainContractTests(unittest.TestCase):
         self.manifest["domains"][0]["code_paths"] = ["../outside"]
         self.save()
         self.assertEqual(self.cli("check", expected=2)["status"], "error")
+
+
+class RequirementDependencyTests(unittest.TestCase):
+    save = test_cli.HarnessTests.save
+    cli = test_cli.HarnessTests.cli
+    add_other_requirement = test_agent.AgentTests.add_other_requirement
+
+    def setUp(self):
+        DomainContractTests.setUp(self)
+
+    def test_dependency_on_another_requirement_is_valid(self):
+        self.manifest["requirements"][0]["depends_on"] = ["REQ-2"]
+        self.save()
+        self.assertEqual(self.cli("check")["status"], "valid")
+
+    def test_invalid_dependencies_are_reported_before_development(self):
+        cases = {
+            "unknown requirement REQ-MISSING": {"REQ-1": ["REQ-MISSING"]},
+            "cannot depend on itself": {"REQ-1": ["REQ-1"]},
+            "cycle: REQ-1 -> REQ-2 -> REQ-1": {"REQ-1": ["REQ-2"], "REQ-2": ["REQ-1"]},
+            "duplicate": {"REQ-1": ["REQ-2", "REQ-2"]},
+            "nonempty array": {"REQ-1": []},
+        }
+        for expected, links in cases.items():
+            with self.subTest(expected=expected):
+                for requirement in self.manifest["requirements"]:
+                    requirement.pop("depends_on", None)
+                    if requirement["id"] in links:
+                        requirement["depends_on"] = links[requirement["id"]]
+                self.save()
+                self.assertIn(expected, self.cli("check", expected=2)["error"])
+
+    def test_order_puts_prerequisites_first_and_keeps_contract_order_otherwise(self):
+        def ids(requirements):
+            return [r["id"] for r in requirement_order(requirements)]
+        plain = [{"id": "A"}, {"id": "B"}, {"id": "C"}]
+        self.assertEqual(ids(plain), ["A", "B", "C"])
+        self.assertEqual(ids([{"id": "A", "depends_on": ["C"]}, {"id": "B"}, {"id": "C"}]), ["B", "C", "A"])
+        self.assertEqual(ids([{"id": "ORDER", "depends_on": ["STOCK"]}, {"id": "STOCK"}]), ["STOCK", "ORDER"])
+
+    def test_spec_dependencies_reach_the_contract_and_are_validated(self):
+        spec = test_auto.specification()
+        spec["requirements"][0]["depends_on"] = ["REQ-DOUBLE"]
+        spec["requirements"][1]["depends_on"] = []
+        validate_spec(spec)
+        manifest = make_manifest(spec)
+        self.assertEqual([r.get("depends_on") for r in manifest["requirements"]], [["REQ-DOUBLE"], None])
+        self.assertIn("선행 요구사항: REQ-DOUBLE", render_spec(spec))
+        spec["requirements"][1]["depends_on"] = ["REQ-VALUE"]
+        with self.assertRaises(AgentError) as raised:
+            validate_spec(spec)
+        self.assertEqual(raised.exception.reason, "invalid_response")
+        self.assertIn("cycle", str(raised.exception))
 
 
 class DomainAgentTests(unittest.TestCase):

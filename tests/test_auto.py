@@ -64,8 +64,9 @@ def verdict(check, kind, quote=""):
 class FakeAI:
     """Routes every Claude and Codex phase; QA and judge calls must only see the independent workspace."""
 
-    def __init__(self, test, qa=None, judge=None, implementation=BUGGY, review=None):
+    def __init__(self, test, qa=None, judge=None, implementation=BUGGY, review=None, spec=None):
         self.test = test
+        self.spec = spec or specification()
         self.qa = qa or (lambda slot: GOOD[slot["requirement"]])
         self.judge = judge or (lambda failure: verdict(failure["check"], "implementation_defect", NEGATIVE_QUOTE))
         self.review = review or (lambda context: test_roles.review())
@@ -82,7 +83,7 @@ class FakeAI:
         phase = context["phase"]
         self.calls.append(("claude", phase, context))
         if phase == "spec":
-            return specification()
+            return self.spec
         if phase == "design":
             return test_roles.design()
         if phase == "review":
@@ -213,6 +214,61 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(resumed.phases("claude")[0], "qa_judge")
         self.assertNotIn("qa", resumed.phases("claude"))
         self.assertEqual((self.root / APP).read_text(encoding="utf-8"), FIXED)
+
+    def reverse_requirements(self):
+        manifest = json.loads((self.root / "harness.json").read_text(encoding="utf-8"))
+        manifest["requirements"].reverse()
+        (self.root / "harness.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def test_pending_qa_modules_keep_their_owner_when_the_contract_is_reordered(self):
+        fake = FakeAI(self, judge=lambda failure: verdict(failure["check"], "needs_input"),
+                      qa=lambda slot: WRONG_VALUE if slot["requirement"] == "REQ-VALUE" else GOOD[slot["requirement"]])
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(result["reason"], "qa_question", result)
+        self.assertEqual(result["qa_slots"], {"REQ-VALUE": "CHK-QA-001", "REQ-DOUBLE": "CHK-QA-002"})
+        self.reverse_requirements()
+
+        resumed = FakeAI(self, judge=lambda failure: verdict(failure["check"], "needs_input"))
+        result = self.run_auto(resumed)
+        self.assertEqual(result["reason"], "qa_question", result)
+        self.assertNotIn("qa", resumed.phases("claude"))
+        failures = resumed.contexts("qa_judge")[0]["failures"]
+        self.assertEqual(sorted((f["check"], f["requirement"], f["test"]) for f in failures),
+                         [("CHK-QA-001", "REQ-VALUE", "qa/test_qa_001.py"),
+                          ("CHK-QA-002", "REQ-DOUBLE", "qa/test_qa_002.py")])
+        self.assertEqual((self.root / "qa" / "test_qa_001.py").read_text(encoding="utf-8"), WRONG_VALUE)
+
+    def test_registered_qa_keeps_its_requirement_when_the_contract_is_reordered(self):
+        fake = FakeAI(self, judge=lambda failure: verdict(failure["check"], "needs_input"))
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(result["reason"], "qa_question", result)
+        self.assertEqual(list(self.qa_checks()), ["CHK-QA-001"])
+        self.reverse_requirements()
+
+        resumed = FakeAI(self)
+        result = self.run_auto(resumed)
+        self.assertEqual((result["status"], result["reason"]), ("passed", "qa_verified"), result)
+        self.assertNotIn("qa", resumed.phases("claude"))
+        self.assertEqual([(f["check"], f["requirement"]) for f in resumed.contexts("qa_judge")[0]["failures"]],
+                         [("CHK-QA-002", "REQ-DOUBLE")])
+        self.assertEqual({key: check["scenarios"] for key, check in self.qa_checks().items()},
+                         {"CHK-QA-001": ["SCN-VALUE"], "CHK-QA-002": ["SCN-DOUBLE"]})
+        self.assertEqual([r["id"] for r in load_manifest(self.root)["requirements"]], ["REQ-DOUBLE", "REQ-VALUE"])
+
+    def test_prerequisites_are_developed_first_without_moving_contract_or_qa_ids(self):
+        spec = specification()
+        spec["requirements"][0]["depends_on"] = ["REQ-DOUBLE"]  # listed first, built second
+        fake = FakeAI(self, implementation=FIXED, spec=spec)
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("passed", "qa_verified"), result)
+        self.assertEqual([r["id"] for r in result["requirements"] if r["cause"] == "development"],
+                         ["REQ-DOUBLE", "REQ-VALUE"])
+        manifest = load_manifest(self.root)
+        self.assertEqual([(r["id"], r.get("depends_on")) for r in manifest["requirements"]],
+                         [("REQ-VALUE", ["REQ-DOUBLE"]), ("REQ-DOUBLE", None)])
+        self.assertEqual({key: check["scenarios"] for key, check in self.qa_checks().items()},
+                         {"CHK-QA-001": ["SCN-VALUE"], "CHK-QA-002": ["SCN-DOUBLE"]})
+        self.assertEqual({tuple(context["code_paths"]) for context in fake.contexts("implement")}, {("src/value",)})
 
     def test_qa_registration_needs_only_final_review_and_same_rerun_calls_no_model(self):
         fake = FakeAI(self, implementation=FIXED)
