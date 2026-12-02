@@ -324,6 +324,36 @@ class AutoTests(unittest.TestCase):
                          ("needs_input", "red_not_observed", "REQ-DOUBLE"))
         self.assertNotIn("QA judged", result["message"])
 
+    def test_resume_does_not_restore_a_defect_when_the_check_definition_changed(self):
+        from harness.auto import unresolved_defects
+        self.interrupt_after_defect_registration(FakeAI(self, implementation=RAISES))
+        self.assertEqual(unresolved_defects(self.root, load_manifest(self.root), "REQ-DOUBLE"), ("CHK-QA-002",))
+        # Same check ID and an untouched judged module, but the check now runs another module.
+        (self.root / "qa" / "test_qa_other.py").write_text(GOOD["REQ-DOUBLE"], encoding="utf-8")
+        manifest = json.loads((self.root / "harness.json").read_text(encoding="utf-8"))
+        next(c for c in manifest["checks"] if c["id"] == "CHK-QA-002")["command"][-1] = "test_qa_other.py"
+        (self.root / "harness.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.assertEqual(unresolved_defects(self.root, load_manifest(self.root), "REQ-DOUBLE"), ())
+        result = self.run_auto(FakeAI(self))
+        self.assertEqual((result["status"], result["reason"], result["requirement"]),
+                         ("needs_input", "red_not_observed", "REQ-DOUBLE"))
+        self.assertNotIn("QA judged", result["message"])
+
+    def test_qa_module_changed_while_judged_stops_before_registration(self):
+        module = self.root / "qa" / "test_qa_002.py"
+        edited = GOOD["REQ-DOUBLE"] + "# saved by the user while the judge was reading\n"
+
+        def judge(failure):
+            module.write_text(edited, encoding="utf-8")
+            return verdict(failure["check"], "implementation_defect", NEGATIVE_QUOTE)
+
+        result = self.run_auto(FakeAI(self, implementation=RAISES, judge=judge), brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("needs_input", "inputs_changed"), result)
+        self.assertEqual(result["changed_files"], ["qa/test_qa_002.py"])
+        self.assertNotIn("CHK-QA-002", self.qa_checks())
+        self.assertEqual((result["qa_defects"], result["qa_rollbacks"]), ([], 0))
+        self.assertEqual(module.read_text(encoding="utf-8"), edited)
+
     def test_interruption_right_after_defect_registration_requires_approval(self):
         self.interrupt_after_defect_registration(FakeAI(self))
         (self.root / APP).write_text(FIXED, encoding="utf-8")  # fixed outside the harness

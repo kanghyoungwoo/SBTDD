@@ -162,22 +162,27 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def same_file(path, sha256):
+    return path.is_file() and digest(path) == sha256
+
+
 def unresolved_defects(root, manifest, requirement):
-    """QA checks judged implementation_defect for the requirement by an earlier auto run that are still
-    registered, whose module is byte-identical to the judged one, and that no later agent run resolved."""
+    """QA checks judged implementation_defect for the requirement by an earlier auto run whose registered
+    definition (runner, command, scenarios) and module are unchanged since the judgment, and that no
+    later agent run resolved. Records without a definition are not restored."""
     runs = (json.loads(path.read_text(encoding="utf-8"))
             for path in (root / ".harness" / "agent-runs").glob("*/run.json"))
     resolved = max((run["started_at"] for run in runs
                     if run.get("requirement") == requirement and run.get("status") == "passed"), default="")
-    registered = {check["id"] for check in manifest["checks"] if check["kind"] == "qa"}
+    registered = {check["id"]: check for check in manifest["checks"] if check["kind"] == "qa"}
     defects = {}
     for path in sorted((root / ".harness" / "auto-runs").glob("*/run.json")):
         for defect in json.loads(path.read_text(encoding="utf-8")).get("qa_defects", []):
             if defect["requirement"] == requirement and defect["recorded_at"] > resolved:
                 defects[defect["check"]] = defect
-    return tuple(sorted(check for check, defect in defects.items() if check in registered
-                        and (root / defect["test"]).is_file()
-                        and digest(root / defect["test"]) == defect["module_sha256"]))
+    return tuple(sorted(check for check, defect in defects.items()
+                        if check in registered and registered[check] == defect.get("definition")
+                        and same_file(root / defect["test"], defect["module_sha256"])))
 
 
 def integrity_reason(result):
@@ -362,10 +367,12 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                                      "reason": integrity_reason(results[r["id"]])}
                         for r in failed if results[r["id"]]["reason"] == "test_integrity"}
             judged = [r for r in failed if slot(r)[0] not in verdicts]
+            judged_sha256 = {}  # the copies the judge reads; its call cannot change them
             if judged:
                 (view / "qa").mkdir()
                 for requirement in judged:
                     shutil.copyfile(root / slot(requirement)[1], view / slot(requirement)[1])
+                    judged_sha256[slot(requirement)[0]] = digest(view / slot(requirement)[1])
                 failures = [{"check": slot(r)[0], "requirement": r["id"], "description": r["description"],
                              "test": slot(r)[1], **{key: results[r["id"]][key] for key in ("exit_code", "reason")},
                              "stdout": results[r["id"]]["stdout"][-12000:], "stderr": results[r["id"]]["stderr"][-12000:]}
@@ -411,11 +418,17 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                 if report["qa_rollbacks"] == max_attempts:
                     return finish("failed", "qa_rollback_limit",
                                   message=f"QA still found implementation defects after {max_attempts} rollbacks.")
+                # The judgment covers the copy the judge read; a module saved meanwhile was never judged.
+                changed = [slot(r)[1] for r in defects if not same_file(root / slot(r)[1], judged_sha256[slot(r)[0]])]
+                if changed:
+                    raise AgentError("inputs_changed", "QA modules changed after the judge read them; rerun to judge "
+                                     "the current modules.", status="needs_input", changed_files=changed)
                 report["qa_rollbacks"] += 1
                 # Saved before registration, so a rerun can restore the judgment after an interruption.
                 recorded = datetime.now(timezone.utc).isoformat()
                 report["qa_defects"].extend({"check": slot(r)[0], "requirement": r["id"], "test": slot(r)[1],
-                                             "module_sha256": digest(root / slot(r)[1]), "recorded_at": recorded}
+                                             "definition": qa_check(manifest, r),
+                                             "module_sha256": judged_sha256[slot(r)[0]], "recorded_at": recorded}
                                             for r in defects)
                 save()
                 register(defects)

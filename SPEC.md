@@ -341,14 +341,19 @@ BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
    - needs_input: 질문과 함께 needs_input(qa_question)으로 중단한다.
    - qa_error: 모듈을 `discarded/`에 보존하고 삭제한 뒤, 이전 내용과 판정을 다음 QA 작성에
      전달한다. 같은 검사가 한 실행에서 두 번 qa_error면 needs_input(qa_rejected)이다.
-   - implementation_defect: 판정을 run.json의 qa_defects(check/requirement/test/
-     module_sha256/recorded_at)에 먼저 저장하고, 검사를 계약에 등록한 뒤 해당 요구사항의 agent를
-     다시 실행한다. 롤백 라운드는 --max-attempts까지이며 넘으면 failed(qa_rollback_limit)다.
+   - implementation_defect: 판정자는 작업 폴더에 복사한 모듈을 읽는다. 등록 직전에 프로젝트의
+     모듈이 그 사본과 다르면(판정을 기다리는 동안 저장한 경우 등) 판정을 기록하거나 등록·롤백하지
+     않고, changed_files와 함께 needs_input(inputs_changed)으로 멈춘다. 다시 실행하면 현재 모듈을
+     새로 판정한다. 같으면 판정을 run.json의 qa_defects(check/requirement/test/definition/
+     module_sha256/recorded_at)에 먼저 저장한다. definition은 등록할 QA 검사 정의 전체(runner,
+     command, 시나리오 등)이고, module_sha256은 판정자가 읽은 사본의 해시다. 그다음 검사를 계약에
+     등록하고 해당 요구사항의 agent를 다시 실행한다. 롤백 라운드는 --max-attempts까지이며 넘으면
+     failed(qa_rollback_limit)다.
      재실행 시 1단계에서 개발하는 요구사항에는, 이전 auto 실행이 저장한 결함 판정 가운데 다음
-     조건을 모두 만족하는 것을 재판정 없이 복원해 같은 Red 예외를 적용한다. 그 QA 검사가 아직
-     계약에 등록되어 있고, 모듈의 sha256이 판정 당시와 같으며, 판정 이후 그 요구사항의 agent
-     실행이 passed로 끝난 적이 없어야 한다. 모듈이 바뀌었으면 복원하지 않고 일반 Red 기준을
-     적용한다.
+     조건을 모두 만족하는 것을 재판정 없이 복원해 같은 Red 예외를 적용한다. 같은 ID의 QA 검사가
+     기록된 definition과 똑같은 정의로 계약에 등록되어 있고, 모듈의 sha256이 판정 당시와 같으며,
+     판정 이후 그 요구사항의 agent 실행이 passed로 끝난 적이 없어야 한다. 검사 정의나 모듈이
+     바뀌었거나 definition이 없는 이전 기록이면 복원하지 않고 일반 Red 기준을 적용한다.
 5. 모든 요구사항에 QA 검사가 등록되면 전체 검사를 실행한다. passed가 아니면
    failed(final_verification)다. passed면 그 검사 기록의 fingerprint_after를 최종 지문 F로 정한다.
 6. 승인 확정: claude-codex 흐름에서 요구사항마다 최신 agent 실행을 확인한다. 승인 상태이고
