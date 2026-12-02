@@ -18,6 +18,8 @@ APP = Path("src", "value", "app.py")
 STUB = "def value():\n    raise NotImplementedError\n\n\ndef double(x):\n    raise NotImplementedError\n"
 BUGGY = "def value():\n    return 2\n\n\ndef double(x):\n    return abs(x) * 2\n"
 FIXED = "def value():\n    return 2\n\n\ndef double(x):\n    return x * 2\n"
+RAISES = ("def value():\n    return 2\n\n\ndef double(x):\n    if x < 0:\n"
+          "        raise TypeError('negative input')\n    return x * 2\n")
 
 
 def specification():
@@ -49,6 +51,9 @@ SKIPPED = module("self.skipTest('later')")
 EXPECTED_FAILURE = ("import unittest\nfrom src.value.app import double, value\n"
                     "class Tests(unittest.TestCase):\n    @unittest.expectedFailure\n"
                     "    def test_behavior(self):\n        self.assertEqual(double(-3), 6)\n")
+EMPTY = "import unittest\nfrom src.value.app import double, value\n"
+SKIP_AND_FAIL = (module("self.skipTest('later')")
+                 + "    def test_other(self):\n        self.assertEqual(double(-3), 6)\n")
 
 
 def verdict(check, kind, quote=""):
@@ -331,6 +336,48 @@ class AutoTests(unittest.TestCase):
         self.assertEqual((qa["status"], qa["reason"], qa["tests"]["run"], qa["tests"]["skipped"]),
                          ("failed", "test_integrity", 1, 1))
 
+    def test_empty_or_partly_skipped_qa_is_rewritten_whatever_the_exit_code(self):
+        invalid = {"REQ-VALUE": EMPTY, "REQ-DOUBLE": SKIP_AND_FAIL}
+        fake = FakeAI(self, implementation=FIXED,
+                      qa=lambda slot: GOOD[slot["requirement"]] if "previous" in slot else invalid[slot["requirement"]])
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("passed", "qa_verified"), result)
+        self.assertNotIn("qa_judge", fake.phases("claude"))
+        first = result["qa_rounds"][0]
+        self.assertEqual(first["registered"], [])
+        # An empty module exits 5 on Python 3.12+ (0 on 3.11); the skip plus failure exits 1.
+        self.assertEqual([r["reason"] for r in first["results"]], ["test_integrity"] * 2)
+        self.assertEqual(first["results"][1]["exit_code"], 1)
+        self.assertEqual([item["verdict"]["by"] for item in first["discarded"]], ["harness"] * 2)
+        rewrite = {slot["requirement"]: slot for slot in fake.contexts("qa")[1]["slots"]}
+        self.assertIn("no test ran", rewrite["REQ-VALUE"]["judgment"]["reason"])
+        self.assertIn("1 skipped", rewrite["REQ-DOUBLE"]["judgment"]["reason"])
+        self.assertEqual(sorted(self.qa_checks()), ["CHK-QA-001", "CHK-QA-002"])
+        for index, requirement in enumerate(("REQ-VALUE", "REQ-DOUBLE"), 1):
+            self.assertEqual((self.root / "qa" / f"test_qa_{index:03}.py").read_text(encoding="utf-8"), GOOD[requirement])
+
+    def test_qa_import_error_still_goes_to_the_judge(self):
+        broken = "import unittest\nfrom src.value.app import missing\n"
+        fake = FakeAI(self, implementation=FIXED,
+                      qa=lambda slot: broken if slot["requirement"] == "REQ-VALUE" and "previous" not in slot
+                      else GOOD[slot["requirement"]],
+                      judge=lambda failure: verdict(failure["check"], "qa_error", VALUE_QUOTE))
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual(result["qa_rounds"][0]["results"][0]["reason"], "exit_code")
+        self.assertEqual(result["qa_rounds"][0]["results"][0]["tests"]["load_errors"], 1)
+        self.assertEqual(self.verdicts(result), [("CHK-QA-001", "qa_error")])
+
+    def test_judged_qa_defect_raising_in_domain_code_is_repaired(self):
+        fake = FakeAI(self, implementation=RAISES)
+        result = self.run_auto(fake, brief_path=self.brief)
+        self.assertEqual((result["status"], result["reason"]), ("passed", "qa_verified"), result)
+        self.assertEqual(self.verdicts(result), [("CHK-QA-002", "implementation_defect")])
+        self.assertEqual((self.root / APP).read_text(encoding="utf-8"), FIXED)
+        failure = next(f for f in fake.contexts("implement")[-1]["failures"] if f["id"] == "CHK-QA-002")
+        self.assertEqual([(o["exception"], o["file"]) for o in failure["test_outcomes"]],
+                         [("TypeError", APP.as_posix())])
+
     def test_generated_check_red_needs_behavior_failure_not_import_error(self):
         self.assertEqual(self.run_auto(FakeAI(self, implementation=FIXED),
                                        brief_path=self.brief)["reason"], "qa_verified")
@@ -428,6 +475,28 @@ class AutoContractTests(unittest.TestCase):
                     dict(check, **change) for check in manifest["checks"]])), encoding="utf-8")
                 with self.assertRaises(ValueError):
                     load_manifest(root)
+
+    def test_red_rule_accepts_domain_exceptions_only_for_judged_defects(self):
+        from harness.agent import behavioral_red
+
+        def check(*outcomes):
+            return {"runner": "unittest", "test_outcomes": [
+                {"test": "t", "outcome": kind, "exception": name, "file": path} for kind, name, path in outcomes]}
+
+        domain = ["src/value"]
+        assertion = ("failure", "AssertionError", "qa/test_qa_002.py")
+        stub = ("error", "NotImplementedError", "src/value/app.py")
+        raised = ("error", "TypeError", "src/value/app.py")
+        in_test = ("error", "TypeError", "qa/test_qa_002.py")
+        loading = ("load_error", "ImportError", "qa/test_qa_002.py")
+        cases = [((assertion,), True, True), ((stub,), True, True), ((raised,), False, True),
+                 ((assertion, raised), False, True), ((in_test,), False, False), ((loading,), False, False),
+                 ((raised, loading), False, False), ((), False, False)]
+        for outcomes, general, judged in cases:
+            with self.subTest(outcomes=outcomes):
+                self.assertEqual(behavioral_red(check(*outcomes), domain), general)
+                self.assertEqual(behavioral_red(check(*outcomes), domain, judged_defect=True), judged)
+        self.assertTrue(behavioral_red({"status": "failed"}, domain))
 
     def test_validators_reject_inconsistent_responses(self):
         judgment = {"summary": "Judged", "question": "", "verdicts": [verdict("CHK-QA-001", "qa_error", VALUE_QUOTE)]}

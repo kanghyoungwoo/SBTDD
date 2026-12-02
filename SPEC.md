@@ -74,9 +74,15 @@ Python 실행 파일로 치환한다. 검사별 `timeout_seconds`는 양의 정�
 auto는 자신이 만든 검사에 이 필드를 붙인다. 하네스는 `-m unittest`를 같은 인자와 같은 출력·종료
 코드의 내장 러너로 바꿔 실행하고, 테스트마다 결과(성공·실패·오류·로딩 오류·skip·expected
 failure·unexpected success)와 예외 타입, 예외가 발생한 파일을 기록한다. 결과에는 개수를 담은
-`tests`와 성공 외 결과 목록인 `test_outcomes`가 붙는다. 이 검사는 종료 코드 0이어도 실행한
-테스트가 없거나 성공하지 않은 테스트가 하나라도 있으면 failed(test_integrity)다. 결과 보고가
-없을 때도 마찬가지다. runner가 없는 사용자 정의 명령은 종료 코드 계약을 그대로 따른다.
+`tests`와 성공 외 결과 목록인 `test_outcomes`가 붙는다. 종료 코드와 관계없이 수집한 테스트가
+없거나(로딩 오류 없이 실행 0건), skip·expected failure·unexpected success가 하나라도 있으면
+failed(test_integrity)다. 같은 검사에 단정 실패가 섞여 있어도 마찬가지다. 종료 코드 0인데 결과
+보고가 없을 때도 test_integrity다. import·로딩 오류는 빈 테스트가 아니라 일반 실패(exit_code)로
+남는다. 보장 범위는 unittest가 보고한 결과 유형의 구분까지이며, 예를 들어 setUp에서 발생한
+AssertionError도 단정 실패로 본다. runner가 없는 사용자 정의 명령은 종료 코드 계약을 그대로
+따른다. 전환은 검사 단위다. 이 필드가 생기기 전에 만든 검사는 표시가 없어 종료 코드로 판정하므로,
+기존 프로젝트를 재개하면 예전 검사와 새로 등록한 QA 검사에 서로 다른 규칙이 함께 적용될 수 있다.
+예전 검사도 엄격하게 판정하려면 사람이 그 검사에 `"runner": "unittest"`를 추가한다.
 
 ## 검증 이력과 변경
 
@@ -189,6 +195,11 @@ python -m harness [--root PROJECT] agent [--requirement ID]
    runner가 unittest인 검사는 실패한 테스트가 하나 이상이고, 그 모두가 단정 실패이거나
    선택한 요구사항의 code_paths에서 발생한 NotImplementedError여야 Red다. 테스트 로딩·import
    오류와 그 밖의 예외(누락된 의존성, 테스트 코드의 오류 등)는 Red 증거가 아니다.
+   예외: auto가 implementation_defect로 판정된 QA 검사로 롤백할 때, 그 QA 검사에서는
+   code_paths에서 발생한 예외(마지막 traceback 위치 기준)를 타입과 관계없이 Red로 인정한다.
+   판정자의 결함 판정이 동작 근거를 대신하기 때문이다. 로딩 오류와 code_paths 밖의 예외는
+   여전히 Red가 아니며, 이 때문에 멈추면 red_not_observed 메시지에 QA는 구현 결함으로
+   판정했지만 자동 수정의 Red 기준을 충족하지 못했다는 사실을 밝힌다.
 5. 구현 단계는 code_paths의 파일만 수정한다. 선택한 요구사항에 도메인이 있으면 그 도메인의
    code_paths로 좁힌다. Claude 검토의 수정 요청도 같은 범위로 제한한다. 테스트와 나머지
    추적 입력은 고정한다.
@@ -316,7 +327,8 @@ BRIEF.md, SPEC.md)를 이어서 실행한다. 다른 조합은 오류다.
    outputs에 해당하는 경로는 이 비교에서 제외한다.
 3. 등록: 통과한 모듈은 해당 요구사항의 모든 시나리오에 연결한 `qa` 검사로 계약에 추가하고
    inputs에 `qa`를 추가한다. 계약 변경과 QA 모듈 폐기는 하네스만 수행한다. QA 검사는
-   `"runner": "unittest"`로 실행·등록되므로 skip, expectedFailure, 빈 실행은 통과가 아니며
+   `"runner": "unittest"`로 실행·등록되므로 skip, expectedFailure, 빈 실행은 종료 코드나 다른
+   실패와 섞였는지와 관계없이 통과가 아니며
    등록 후 전체 검사에서도 같은 규칙을 적용한다. test_integrity로 실패한 모듈은 brief와
    무관한 규칙 위반이므로 판정자에게 보내지 않는다. 하네스가 `by: harness`인 qa_error로
    처리하고(brief_quote는 비움) 아래 qa_error 절차를 따른다.

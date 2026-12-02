@@ -309,15 +309,17 @@ def verification_details(record, record_path=None):
                                   | ({"tests": r["tests"]} if "tests" in r else {}) for r in record["results"]]}
 
 
-def behavioral_red(result, code_paths):
+def behavioral_red(result, code_paths, judged_defect=False):
     """Custom commands keep the exit-code contract. A harness unittest check is Red only when every
     broken test failed an assertion or raised NotImplementedError from the requirement's code_paths;
-    load, import and environment errors are not evidence about the behavior."""
+    load, import and environment errors are not evidence about the behavior. For a QA check that the
+    judge found to be an implementation defect, any exception raised from those code_paths also counts."""
     if "runner" not in result:
         return True
     broken = [o for o in result.get("test_outcomes", []) if o["outcome"] in ("failure", "error", "load_error")]
     return bool(broken) and all(
-        o["outcome"] == "failure" or o["outcome"] == "error" and o["exception"] == "NotImplementedError"
+        o["outcome"] == "failure" or o["outcome"] == "error"
+        and (judged_defect or o["exception"] == "NotImplementedError")
         and o["file"] is not None and any(Path(o["file"]).is_relative_to(path) for path in code_paths)
         for o in broken)
 
@@ -394,9 +396,10 @@ def last_review(record):
 
 @interrupt_on_term
 def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=300, prepare=True,
-              previous=None, final=None):
+              previous=None, final=None, qa_defects=()):
     """previous is the requirement's latest agent record; its last review carries over into this run.
-    final is a passed full verification record: review it read-only against previous's approved inputs."""
+    final is a passed full verification record: review it read-only against previous's approved inputs.
+    qa_defects are QA check IDs judged implementation_defect; see behavioral_red."""
     require("agent" in manifest, "harness.json needs agent.code_paths and agent.test_paths")
     require(type(max_attempts) is int and max_attempts > 0, "max-attempts must be a positive integer")
     require(type(timeout_seconds) is int and timeout_seconds > 0, "timeout-seconds must be a positive integer")
@@ -578,10 +581,13 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
         feedback = verify("red", "--requirement", requirement)
         failed = {r["id"] for r in feedback["results"]
                   if r["status"] == "failed" and r["reason"] == "exit_code" and r["exit_code"] != 0
-                  and behavioral_red(r, code_paths)}
+                  and behavioral_red(r, code_paths, r["id"] in qa_defects)}
         if not response["red_check_ids"] or not set(response["red_check_ids"]) <= failed:
+            judged = (f"QA judged {sorted(qa_defects)} an implementation defect, but the checks did not meet the Red "
+                      f"rule for automatic repair (assertion failures or exceptions raised from {code_paths}). "
+                      if qa_defects else "")
             return finish("needs_input", "red_not_observed",
-                          message=f"Expected Red {response['red_check_ids']}; observed ordinary failures {sorted(failed)}. Inspect the checks and evidence before retrying.",
+                          message=f"{judged}Expected Red {response['red_check_ids']}; observed ordinary failures {sorted(failed)}. Inspect the checks and evidence before retrying.",
                           **red_details(feedback, response["red_check_ids"], failed))
         originally_passed = {r["id"] for r in baseline["results"] if r["status"] == "passed"}
         regressions = []

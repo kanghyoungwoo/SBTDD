@@ -416,10 +416,17 @@ def execute_check(root, check, python=None):
         summary = unittest_report(report)
         if summary is not None:
             result["tests"], result["test_outcomes"] = summary
-        # Exit code 0 is Green only when every test that ran passed: no skips, expected failures or empty runs.
-        if result["status"] == "passed" and (summary is None or summary[1] or not 0 < summary[0]["run"] == summary[0]["passed"]):
+        # Empty discovery, skips, expected failures and unexpected successes break the rules for generated
+        # tests whatever the exit code; load errors stay ordinary failures. Exit 0 without a report is not Green.
+        if result["reason"] == "exit_code" and (
+                integrity_broken(summary[0]) if summary is not None else result["status"] == "passed"):
             result.update(status="failed", reason="test_integrity")
     return result
+
+
+def integrity_broken(tests):
+    empty = tests["run"] == 0 and not tests["load_errors"] and not tests["errors"]
+    return bool(empty or tests["skipped"] or tests["expected_failures"] or tests["unexpected_successes"])
 
 
 @interrupt_on_term

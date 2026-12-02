@@ -199,9 +199,9 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         save()
         return report
 
-    def develop(requirement, cause, previous=None, final=None):
+    def develop(requirement, cause, previous=None, final=None, qa_defects=()):
         result = run_agent(root, load_manifest(root), requirement, max_attempts, timeout_seconds, prepare=False,
-                           previous=previous, final=final)
+                           previous=previous, final=final, qa_defects=qa_defects)
         report["requirements"].append({"id": requirement, "cause": cause, "status": result["status"],
                                        "reason": result["reason"], "record": result["record"]})
         report["project_status"] = result["project_status"]
@@ -390,7 +390,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                 register(defects)
                 save()
                 for requirement in defects:
-                    result = develop(requirement["id"], slot(requirement)[0])
+                    result = develop(requirement["id"], slot(requirement)[0], qa_defects=(slot(requirement)[0],))
                     if result["status"] != "passed":
                         return finish(result["status"], result["reason"], requirement=requirement["id"],
                                       **details(result))
