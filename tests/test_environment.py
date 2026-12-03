@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from harness.agent import invoke_codex, run_agent
 from harness.core import load_manifest
-from tests import test_agent, test_auto, test_cli
+from tests import test_agent, test_auto, test_cli, test_init
 
 
 # Installs a package without network: the setup command writes a module and its metadata into the venv.
@@ -114,8 +114,7 @@ class NetworkTests(unittest.TestCase):
         directory = self.root / context["phase"] / str(context.get("network"))
         directory.mkdir(parents=True)
         process = Mock(returncode=0)
-        response = ({"verdict": "approved", "summary": "Fine", "question": "", "findings": []}
-                    if context["phase"] == "spec_review" else test_agent.response())
+        response = test_init.spec_review() if context["phase"] == "spec_review" else test_agent.response()
         process.communicate.return_value = (json.dumps(response), "")
         with patch("harness.agent.shutil.which", return_value="codex.exe"), \
                 patch("harness.agent.subprocess.Popen", return_value=process) as launch:

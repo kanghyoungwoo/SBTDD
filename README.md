@@ -2,7 +2,7 @@
 
 **명세에서 비즈니스 시나리오, 테스트, 구현, 검토까지 연결하는 개발 하네스입니다.**
 
-Claude가 설계·검토하고 Codex가 코드를 구현합니다. 공통 검증 CLI가 테스트를 직접 실행하고, 어떤 요구사항을 어떤 검사로 확인했는지 실행 증거를 남깁니다. AI 없이 검증 CLI만 사용할 수도 있습니다.
+기본 설정에서는 Claude가 설계·검토하고 Codex가 코드를 구현합니다. 두 역할을 교환하고 각 CLI의 모델과 추론 강도를 지정할 수 있습니다. 공통 검증 CLI가 테스트를 직접 실행하고, 어떤 요구사항을 어떤 검사로 확인했는지 실행 증거를 남깁니다. AI 없이 검증 CLI만 사용할 수도 있습니다.
 
 > An SDD/BDD/TDD development harness with traceable specifications, automated verification, Claude design and review, and Codex implementation.
 
@@ -40,7 +40,7 @@ Harness는 세 가지 개발 방식을 연결해 이 확인 과정을 명시적�
 | --- | --- |
 | `check`, `run`, `status` | Python 3.11 이상, 프로젝트 검사 명령에 필요한 도구 |
 | `agent`의 `codex` 흐름 | 위 환경 + 설치·로그인된 Codex CLI |
-| `init`, `auto`, `agent`의 `claude-codex` 흐름 | 위 환경 + 설치·로그인된 Claude CLI |
+| `init`, `auto`, `agent`의 두 모델 협업 흐름 | 위 환경 + 설치·로그인된 Claude CLI |
 
 Harness의 Python 런타임 의존성은 표준 라이브러리뿐입니다. AI 실행기는 설치된 CLI의 로그인과 모델 설정을 사용합니다. 실제 모델 호출은 해당 계정의 사용량을 소모합니다.
 
@@ -100,13 +100,40 @@ python -B -m harness --root ../NewProject init --brief examples/new_project_brie
 
 `--brief`의 상대 경로는 명령을 실행한 디렉터리 기준입니다. 대상 프로젝트는 아직 없거나, 원본 요구 파일 하나와 `.harness` 이력을 제외하고 비어 있어야 합니다. 가상환경이나 Git 저장소를 만들기 전의 빈 대상 폴더를 사용합니다.
 
+### 역할 교환과 모델 선택
+
+새 프로젝트에서는 사람이 작성한 설정 파일을 `init` 또는 `auto --brief`의 `--environment`에 전달합니다. 기존 프로젝트에서는 `harness.json`의 `agent` 안에 같은 `workflow`와 `models`를 지정합니다. 이후 `agent`와 `auto`는 저장된 설정을 읽습니다.
+
+| 담당 작업 | 기본 `claude-codex` | 반대 `codex-claude` |
+|---|---|---|
+| 명세·분기 제안, 2번 단언 검토, 3번 인수 테스트 작성, 개발 설계·구현 검토, 독립 QA 작성·판정 | Claude | Codex |
+| 명세 검수·분기 확정, 3번 인수 테스트 검토, 스텁·2번 테스트 작성 및 수정, 개발 테스트·구현 | Codex | Claude |
+
+각 CLI의 모델과 effort는 화면에서 (상위권장)으로 표시된 `upper` 항목과 나머지 `other` 항목에 따로 지정합니다. `upper`는 명세·인수 테스트·단언 검토·리뷰·QA 작성과 판정·명세 검수·인수 테스트 검토이고, `other`는 설계·스텁·테스트·구현입니다. [반대 배치 설정 예시](examples/swapped-models.json)는 Codex의 `upper`에 `gpt-6.2-astra`와 `high`, `other`에 `gpt-6.2-sol`과 `medium`을, Claude의 `upper`에 `opus`, `other`에 `sonnet`을 모두 `high`로 지정합니다. 생략한 값은 해당 CLI의 기본 설정을 따릅니다. Claude의 `opus`, `sonnet` 별칭은 최신 버전을 가리키지만 Codex는 모델 ID만 받으므로 새 버전이 나오면 ID를 직접 바꿔야 합니다. 계정에서 사용 가능한 모델 ID나 별칭과 그 모델이 지원하는 effort를 사용하세요. 예시를 실행하려면:
+
+~~~powershell
+python -B -m harness --root PROJECT auto --brief BRIEF_PATH --environment examples/swapped-models.json
+~~~
+
+터미널에서는 `--interactive`로 배치와 각 CLI의 모델·effort를 화면에서 고를 수 있습니다. 채팅이나 자동화에서는 같은 값을 `--workflow`와 `--{codex|claude}-{upper|other}-{model|effort}` 형태의 플래그(예: `--claude-upper-model opus`)로 넘깁니다. 아무것도 입력하지 않으면 기본 배치와 각 CLI의 기본 설정을 씁니다.
+
+~~~powershell
+python -B -m harness --root PROJECT init --brief BRIEF_PATH --interactive
+~~~
+
+화면의 (상위권장)은 실수를 뒤 단계가 잡아내지 못하는 작업입니다. 명세·인수 테스트·리뷰·QA 판정은 합격 기준을 만들고, 명세 검수는 그 기준의 결함을 찾는 마지막 단계이므로 상위 모델이나 높은 effort를 권장합니다. 테스트·구현은 검사가 결과를 확인하고 재시도하므로 낮은 설정도 쓸 수 있습니다.
+
+선택한 값은 `harness.json`의 `agent`에 저장되어 지문에 포함됩니다. 나중에 모델이나 effort를 바꾸면 기존 검사 결과는 stale이 되고 리뷰 승인도 다시 받아야 합니다.
+
+이하 단계 설명과 다이어그램은 기본 배치를 기준으로 합니다. 두 배치 모두 공통 CLI가 Red·Green을 검증합니다.
+
 초기화는 다음 순서로 진행합니다.
 
-1. Claude가 도메인 경계·용어집, 요구사항·설계·Given/When/Then을 구조화합니다. 도메인마다 `src/<패키지>` 코드 경로를 정합니다.
+1. Claude가 도메인 경계·용어집, 요구사항·설계·Given/When/Then을 구조화합니다. 도메인마다 `src/<패키지>` 코드 경로를 정하고, 요구사항마다 인수 테스트 방식(2번·3번)과 선택 이유를 적습니다. brief에 그대로 적히지 않은 결정은 "brief에서 도출"(원문 인용 필요)과 "API 표현 선택"으로 나눠 기록하고, brief가 열어 둔 업무 결정은 질문으로 반환합니다.
 2. Harness가 `BRIEF.md`, `SPEC.md`, `harness.json`과 시나리오별 검사 명령을 만듭니다.
-3. Codex가 brief와 대조해 명세를 읽기 전용으로 검수합니다. 수정 요청이면 Claude가 지적을 반영해 다시 작성하고, 3라운드 안에 승인되지 않으면 `spec_rejected`로 멈춥니다. brief 자체가 모호하면 질문을 반환합니다.
-4. Codex가 `src/`에 미구현 API 뼈대, `tests/`에 실제 기대 결과를 단정하는 unittest 테스트를 작성합니다.
-5. 공통 CLI가 초안을 검사하고, 모든 시나리오의 테스트가 자기 도메인 코드의 `NotImplementedError` 때문에 실패하는지 확인합니다.
+3. Codex가 brief와 대조해 명세를 읽기 전용으로 검수하고, 승인 시 각 요구사항의 방식을 확정합니다. 수정 요청이면 Claude가 지적을 반영해 다시 작성하고, 3라운드 안에 승인되지 않으면 `spec_rejected`로 멈춥니다. brief 자체가 모호하면 질문을 반환합니다. 검수자는 brief에서 뽑은 기대 결과와 전제·범위 제외 문장을 원문 그대로 인용해 대응 시나리오와 함께 반환합니다. 하네스가 인용이 실제로 brief에 있는지 확인하고(공백 무시, 8자 이상), 승인된 표를 SPEC.md의 "원본 요구 추적"에 넣습니다.
+4. 2번이면 Codex가 테스트를 작성하고 Claude가 Then의 각 결과와 단언 줄을 대조합니다. 지적이 남으면 Codex가 해당 파일을 수정합니다. 3번이면 Claude가 승인된 명세로 인수 테스트를 작성합니다. 두 방식 모두 Codex가 공개 API 스텁을 만듭니다. [Claude 작업 지침서](.claude/skills/harness-workflow/acceptance.md)
+5. 공통 CLI가 초안을 검사하고, 모든 시나리오의 테스트가 자기 도메인 코드의 `NotImplementedError` 때문에 실패하는지 확인합니다. Red가 아닌 검사는 그 테스트를 쓴 쪽(2번은 Codex, 3번은 Claude)에 검사 출력을 돌려주어 최대 두 번 고치게 하고, 그래도 Red가 아니면 `scaffold_not_red`로 멈춥니다.
 6. 조건을 충족한 파일을 대상에 배치하고 `ready`를 반환합니다.
 
 **`ready`는 구현 준비 완료입니다. 이 시점의 테스트는 의도적으로 실패합니다.** 빈 테스트, import 오류, 테스트 본문의 인위적인 실패, 이미 통과하는 구현은 유효한 초기 Red로 인정하지 않습니다.
@@ -424,6 +451,7 @@ AI 호출 자료에는 프롬프트, 응답 스키마, 응답 JSON, 표준 출�
 | `reason` | 확인할 내용 |
 | --- | --- |
 | `agent_question` | 질문에 답하고 명세의 모호한 부분 정리 |
+| `assertions_rejected` | 마지막 검토의 `path`와 `findings`에서 누락된 Then 결과와 단언 줄 확인 |
 | `red_not_observed`, `scaffold_not_red` | 기대·관측 Red ID, `check_diagnostics`, `verification_record` 확인 |
 | `scope_changed`, `contract_changed` | `changed_files`와 실제 diff 검토 |
 | `evidence_changed` | 무결성 표시·변경된 증거·incident 로그 확인 및 손상 기록 복구·격리 |

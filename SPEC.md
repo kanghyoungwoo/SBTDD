@@ -130,8 +130,8 @@ FILE은 현재 작업 디렉터리 기준 UTF-8 자연어 요구 파일이다. P
 덮어쓰거나 마이그레이션하지 않는다. 대상 폴더 안의 요구 파일은 생성물의 예약 이름과
 충돌할 수 없다. Python >=3.11, 표준 라이브러리, unittest를 사용한다.
 
-Claude의 spec 단계는 outcome/summary/question/title/design/domains/requirements/scenarios를
-반환한다. 도메인은 DOM- ID와 `src/<패키지>` 형식의 code_paths를 가지며, 모든 요구사항은
+Claude의 spec 단계는 outcome/summary/question/title/design/domains/requirements/scenarios/
+decisions를 반환한다. 도메인은 DOM- ID와 `src/<패키지>` 형식의 code_paths를 가지며, 모든 요구사항은
 domain을 지정한다. design에는 도메인 용어집과 도메인 간 공개 API 사용 방식을 포함한다.
 하네스는 scaffold 전에 도메인 디렉터리를 만든다. 명세·설계의 이름과 API 구조는 제안할 수 있지만 업무 규칙이 빠져 있으면
 needs_input이다. 도메인의 description이나 design에는 그 도메인이 내리는 업무 결정, 소유 상태,
@@ -141,13 +141,21 @@ needs_input이다. 도메인의 description이나 design에는 그 도메인이 
 상태, 유지되는 상태(실패 경로에서 보존할 상태 포함)를 모두 그 시나리오의 Then 문자열 하나에
 적고, 다른 시나리오의 Then으로 누락을 대신하지 않는다. brief의 사전조건과 제외 범위는 새
 의무가 되지 않으며 로그·저장 방식·트랜잭션 기법은 brief가 요구할 때만 관찰 결과다.
+명세가 brief에 그대로 적히지 않은 업무·동작을 정하면 decisions에 한 행씩(kind/decision/basis)
+남긴다. derived_from_brief는 brief가 필연적으로 함의하는 결정이며 basis에 그 brief 절을 그대로
+인용한다. 하네스가 인용을 커버리지와 같은 규칙(공백 무시, 8자 이상)으로 확인하고 어긋나면
+invalid_response다. api_representation은 brief가 정한 결과를 API가 어떻게 표현할지만 정하는
+선택(예: 거절을 예외 대신 반환값으로)이며 basis에 모든 결과가 그대로인 이유를 적는다.
+needs_input은 brief가 열어 둔 업무 결정이고 outcome도 needs_input이어야 한다. 명세 검수는 각
+행의 분류가 맞는지, 행 없이 내린 업무 결정이 없는지 확인한다. 결정은 SPEC.md의 "설계 결정"에
+실린다.
 소스 코드는 생성하지 않는다. 요구사항·시나리오 연결은 기존 CLI의
 계약 검증을 재사용한다. 시나리오마다 CHK-NNN과 tests/test_scenario_NNN.py를 대응시키고
 고정된 unittest discover 명령을 하네스가 생성한다. 모델이 검사 명령을 지정하지 않는다.
 
 하네스가 초안 계약을 만들고 검사한 뒤 Codex가 read-only sandbox에서 brief 기준으로 명세를
 검수한다. 응답은 verdict(approved/changes_requested/needs_input)/summary/question/
-findings(target/issue/change)다. 검수자는 초안을 읽기 전에 brief에서 조건별 규칙과 기대
+findings(target/issue/change)/coverage다. 검수자는 초안을 읽기 전에 brief에서 조건별 규칙과 기대
 결과를 먼저 뽑는다. 그다음 각 규칙을 REQ → 결정·상태를 소유한 DOM → 협력 DOM과 공개 API에
 대조하고(depends_on은 개발 순서일 뿐 소유권 근거가 아니다), 조건별 기대 결과 각각을 SCN의
 Then에 대조한다. 설계에만 있고 해당 행동의 Then에 없는 결과는 누락이다. 같은 의미의 다른
@@ -161,11 +169,24 @@ finding은 대상 ID, brief의 근거와 누락·충돌 내용(issue), 필요한
 failed(spec_rejected), needs_input이면 질문과 함께 scaffold 전에 중단한다.
 검수자가 초안을 수정하면 scope_changed다.
 
+검수자는 brief에서 뽑은 항목과 Then 대조 결과를 coverage 행(kind/quote/result/scenario)으로
+반환한다. 기대 결과(expected_result)에는 그 결과를 Then에 적은 SCN을 적고, 아무 Then에도 없으면
+비워 두고 finding을 낸다. 전제·가정·범위 제외(precondition_or_exclusion)는 시나리오를 적지 않는다.
+하네스는 quote가 공백을 무시하고 brief에 그대로 있는지, 공백을 뺀 길이가 8자 이상인지(brief가 더
+짧으면 brief 길이), 적힌 SCN이 초안에 있는지 확인하고 어긋나면 invalid_response로 멈춘다.
+approved는 기대 결과 행이 하나 이상이고 모두 SCN을 가져야 한다. 승인 직후 scaffold 전에 하네스가
+SPEC.md 끝에 "원본 요구 추적" 표를 덧붙이므로 Red 지문과 배포된 SPEC.md에 표가 포함된다. 표는
+검수가 무엇을 대조했는지 감사하게 할 뿐이며, 검수자가 뽑지 않은 결과까지 찾아 주지는 않는다.
+
 초안은 `.harness/init-runs/<session-id>/draft/`에서 생성한다. BRIEF.md는 입력의 사본,
 SPEC.md는 설계·요구사항·BDD의 문서, harness.json은 실행 가능한 계약이다. 추적 입력은
 이 두 Markdown 파일과 src/, tests/이며 workflow는 claude-codex다.
 
-Codex scaffold 단계는 src/와 tests/에 새 파일만 추가한다. 공개 API는 import 가능하고
+사람이 설정한 `workflow`는 명세 작성자와 구현자 순서로 두 CLI를 배정한다. `claude-codex`가 기본이고 `codex-claude`는 아래의 Claude와 Codex 담당을 모두 교환한다. 기존 단독 `agent` 흐름인 `codex`도 지원한다. `models`에는 CLI마다 `upper`와 `other` 단계 묶음의 모델 ID와 effort를 적는다. `upper`는 명세, 인수 테스트, 단언 검토, 리뷰, QA 작성과 판정, 명세 검수, 인수 테스트 검토이고 `other`는 설계, 스텁과 2번 테스트, 개발 테스트, 구현이다. 모델 ID와 effort는 호출하는 CLI를 따르며, 편집 권한·응답 스키마·검증 조건은 수행하는 단계를 따른다.
+
+요구사항별 `route`와 `route_reason`은 Claude가 제안하고 Codex가 명세 승인으로 확정한다. 3번은 실패 비용이 크고 관찰 계약이 안정된 경우에 선택한다. Claude가 해당 시나리오의 인수 테스트 원문을 반환하고 하네스가 고정 경로에 저장한다.
+
+Codex scaffold 단계는 src/의 스텁과 2번 시나리오의 지정 테스트 파일만 추가한다. 2번은 Red 전에 Claude가 Then 결과별 단언 줄과 지적 사항을 제출한다. Codex는 지적받은 파일만 수정하고, 세 번째 검토에서도 승인되지 않으면 assertions_rejected로 멈춘다. 3번은 반대로 Claude가 쓴 테스트를 Codex가 같은 방식(acceptance_review)으로 검토하고, Claude가 지적(review_findings)과 이전 원문(previous_content)을 받아 전체 모듈을 다시 쓴다. 쓴 쪽과 검토하는 쪽은 언제나 다른 CLI다. 공개 API는 import 가능하고
 미구현 동작은 src/에서 NotImplementedError를 발생시킨다. 테스트는 Given/When/Then의
 실제 기대 결과를 단정하며 TODO 실패, skip, expectedFailure, 구현 자체의 mock을 쓰지 않는다.
 각 테스트는 When을 수행한 뒤 Then의 결과(반환값·오류, 바뀐 상태, 유지된 상태)를 모두 공개
@@ -177,11 +198,17 @@ API로 읽어 검증한다(여러 결과를 튜플 하나로 비교해도 된다
 초기 스캐폴드에서는 일반 unittest 테스트 메서드를 사용하고 subTest를 쓰지 않는다.
 
 공통 CLI로 실제 검사를 실행한다. 각 시나리오에서 하나 이상의 테스트가 실행되고,
-실행한 테스트 수와 오류 수가 같으며, 모든 오류는 해당 시나리오 도메인의 code_paths에서
-발생한 NotImplementedError여야 한다.
+실행한 모든 테스트가 실패나 오류로 끝나며, 각 테스트는 해당 시나리오 도메인의 code_paths에서
+발생한 NotImplementedError에 도달해야 한다. 예외가 없어야 한다는 Then을 단언하려고 그 예외를
+잡아 실패시킨 테스트도 traceback에 그 NotImplementedError가 남으므로 도달로 인정한다.
 unittest의 결과와 traceback에서 이를 확인한다. 선언된 red_check_ids도 전체 검사와
 일치해야 한다. 빈 테스트, 이미 통과한 구현, import·문법 오류, 테스트 본문에서 직접
 발생시킨 NotImplementedError는 준비 완료가 아니다. 업무 의미의 충족까지 자동 인증하지 않는다.
+Red가 아닌 검사는 그 테스트를 쓴 쪽에 Red 규칙과 검사 출력(red_failure)을 돌려준다. 2번은
+스캐폴드 작성자가 그 테스트 파일만 고치고 단언 검토를 다시 받는다. 3번은 인수 테스트 작성자가
+이전 원문(previous_content)을 고친 전체 모듈을 반환하고 하네스가 다시 저장한 뒤 구현자의 단언
+검토를 다시 받는다. 스텁은 바꾸지 않는다. Red 확인은 최대 세 번이며, 세 번째에도 관측된 Red가 전체 검사와 다르면 scaffold_not_red로
+멈춘다. 선언된 red_check_ids가 전체 검사와 다르면 돌려주지 않고 바로 멈춘다.
 
 검사 중 입력이 바뀌거나 보호 파일이 바뀌면 중단한다. 원본 요구와 대상 폴더도 배치 직전에
 다시 확인한다. 검증된 추적 파일만 기존 파일을 덮어쓰지 않고 복사하고, 입력 fingerprint가

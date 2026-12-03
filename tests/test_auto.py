@@ -14,7 +14,7 @@ from harness.auto import run_auto, validate_judgment, validate_qa
 from harness.claude import invoke_claude as claude_adapter
 from harness.core import load_manifest
 from tests import test_cli, test_roles
-from tests.test_init import spec_review
+from tests.test_init import assertion_review, spec_review
 
 
 BRIEF = "value()는 2를 반환한다.\ndouble(x)는 x의 두 배를 반환하며 음수도 두 배로 반환한다.\n"
@@ -34,13 +34,14 @@ def specification():
         "design": "src.value.app exposes value() returning 2 and double(x) returning x * 2.",
         "domains": [{"id": "DOM-VALUE", "description": "Values", "code_paths": ["src/value"]}],
         "requirements": [
-            {"id": "REQ-VALUE", "domain": "DOM-VALUE", "description": "value()는 2를 반환한다"},
-            {"id": "REQ-DOUBLE", "domain": "DOM-VALUE", "description": "double(x)는 x의 두 배를 반환한다"}],
+            {"id": "REQ-VALUE", "route": "2", "route_reason": "Ordinary behavior", "domain": "DOM-VALUE", "description": "value()는 2를 반환한다"},
+            {"id": "REQ-DOUBLE", "route": "2", "route_reason": "Ordinary behavior", "domain": "DOM-VALUE", "description": "double(x)는 x의 두 배를 반환한다"}],
         "scenarios": [
             {"id": "SCN-VALUE", "requirement": "REQ-VALUE",
              "given": "앱이 있다", "when": "value()를 호출한다", "then": "2를 반환한다"},
             {"id": "SCN-DOUBLE", "requirement": "REQ-DOUBLE",
              "given": "x가 2다", "when": "double(2)를 호출한다", "then": "4를 반환한다"}],
+        "decisions": [],
     }
 
 
@@ -88,6 +89,8 @@ class FakeAI:
     def claude(self, root, context, directory, timeout):
         phase = context["phase"]
         self.calls.append(("claude", phase, context))
+        if phase == "assertion_review":
+            return assertion_review(context)
         if phase == "spec":
             return self.spec
         if phase == "design":
@@ -121,7 +124,7 @@ class FakeAI:
         phase = context["phase"]
         self.calls.append(("codex", phase, context))
         if phase == "spec_review":
-            return spec_review()
+            return spec_review(context=context)
         if phase == "scaffold":
             (root / APP).write_text(STUB, encoding="utf-8")
             for index, assertion in enumerate(("self.assertEqual(value(), 2)", "self.assertEqual(double(2), 4)"), 1):

@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import shutil
 
+from .providers import phase_contract, WRITE_PHASES
 from .agent import AgentError, parse_with_repair, run_process, write_json
 from .core import HarnessError, fields, is_text, require
 
@@ -113,22 +114,20 @@ def invoke_claude(root, context, directory, timeout):
     executable = shutil.which("claude")
     if executable is None:
         raise AgentError("agent_missing", "Claude CLI is not on PATH. Install it and run 'claude auth login'.")
-    if context["phase"] == "spec":
-        from .spec import SPEC_INSTRUCTIONS, SPEC_SCHEMA, validate_spec
-        schema, validate, instructions = SPEC_SCHEMA, validate_spec, SPEC_INSTRUCTIONS
-    elif context["phase"] in ("qa", "qa_judge"):
-        from .auto import PHASES
-        instructions, schema, validate = PHASES[context["phase"]]
-    else:
-        schema = DESIGN_SCHEMA if context["phase"] == "design" else REVIEW_SCHEMA
-        validate = validate_design if context["phase"] == "design" else validate_review
-        instructions = INSTRUCTIONS
+    instructions, schema, validate = phase_contract(context["phase"], "claude")
     prompt = instructions + "\nContext:\n" + json.dumps(context, ensure_ascii=False, indent=2)
     (directory / "prompt.txt").write_text(prompt, encoding="utf-8")
     write_json(directory / "schema.json", schema)
+    writing = context["phase"] in WRITE_PHASES
+    tools = "Read,Glob,Grep,Write,Edit" if writing else "Read,Glob,Grep"
+    allowed = "Read,Glob,Grep,Write(./**),Edit(./**)" if writing else tools
     command = [executable, "--print", "--output-format", "json", "--json-schema", json.dumps(schema),
-               "--safe-mode", "--tools", "Read,Glob,Grep", "--allowedTools", "Read,Glob,Grep",
+               "--safe-mode", "--tools", tools, "--allowedTools", allowed,
                "--disallowedTools", "mcp__*", "--permission-mode", "dontAsk", "--no-session-persistence"]
+    if "model" in context:
+        command.extend(["--model", context["model"]])
+    if "effort" in context:
+        command.extend(["--effort", context["effort"]])
     output = run_process(root, command, prompt, directory, timeout, "Claude")
     def parse(text):
         envelope = json.loads(text)

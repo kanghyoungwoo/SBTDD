@@ -1,0 +1,13 @@
+{
+  "workflow": "codex-claude",
+  "models": {
+    "codex": {
+      "upper": {"model": "gpt-6.2-astra", "effort": "high"},
+      "other": {"model": "gpt-6.2-sol", "effort": "medium"}
+    },
+    "claude": {
+      "upper": {"model": "opus", "effort": "high"},
+      "other": {"model": "sonnet", "effort": "high"}
+    }
+  }
+}

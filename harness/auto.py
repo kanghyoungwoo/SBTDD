@@ -8,10 +8,11 @@ import re
 import shutil
 import uuid
 
-from .agent import AgentError, current_state, guarded_invoke, latest_attempts, run_agent, verification_cli, write_json
+from .providers import selection
+from .agent import AgentError, current_state, guarded_invoke, invoke_codex, latest_attempts, run_agent, verification_cli, write_json
 from .claude import invoke_claude
 from .core import (HarnessError, environment_python, execute_check, fields, fingerprint, is_output, is_text, load_manifest,
-                   prepare_environment, require, requirement_order, setup_summary)
+                   prepare_environment, quoted, require, requirement_order, setup_summary)
 from .guard import changed_paths, check_integrity, mark_integrity_violation, plain_path, tree_snapshot
 from .processes import interrupt_on_term
 from .spec import run_init
@@ -145,12 +146,6 @@ PHASES = {"qa": (QA_INSTRUCTIONS, QA_SCHEMA, validate_qa),
           "qa_judge": (JUDGE_INSTRUCTIONS, JUDGE_SCHEMA, validate_judgment)}
 
 
-def quoted(brief, quote):
-    def compact(text):
-        return re.sub(r"\s+", "", text)
-    return compact(quote) in compact(brief)
-
-
 def init_draft(root):
     for path in sorted((root / ".harness" / "init-runs").glob("*/run.json"), reverse=True):
         record = json.loads(path.read_text(encoding="utf-8"))
@@ -159,9 +154,9 @@ def init_draft(root):
     raise HarnessError("auto continues only projects created by 'harness init'; no ready init record was found")
 
 
-def approved(record, use_claude):
+def approved(record, with_review):
     return (record is not None and record.get("status") == "passed"
-            and (not use_claude or record.get("review_status") == "approved"))
+            and (not with_review or record.get("review_status") == "approved"))
 
 
 def digest(path):
@@ -317,14 +312,14 @@ def details(result):
 
 
 @interrupt_on_term
-def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environment_path=None):
+def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environment_path=None, *, settings=None):
     require(type(max_attempts) is int and max_attempts > 0, "max-attempts must be a positive integer")
     require(type(timeout_seconds) is int and timeout_seconds > 0, "timeout-seconds must be a positive integer")
     require((root / "harness.json").exists() == (brief_path is None),
             "Use --brief to start a new project; continue an initialized project without --brief")
     require(environment_path is None or brief_path is not None,
             "--environment applies only with --brief; edit environment in harness.json for an existing project")
-    init = run_init(root, brief_path, timeout_seconds, environment_path) if brief_path is not None else None
+    init = run_init(root, brief_path, timeout_seconds, environment_path, settings=settings) if brief_path is not None else None
     started = datetime.now(timezone.utc)
     session_id = started.strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
     directory = root / ".harness" / "auto-runs" / session_id
@@ -384,10 +379,14 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         shutil.copytree(draft / "src", path / "src")
         return path
 
-    def claude(name, context, folder, view):
+    def call_qa(name, context, folder, view):
         call = folder / name
         call.mkdir()
-        raw, _ = guarded_invoke(view, root, invoke_claude, context, call, timeout_seconds)
+        chosen = selection(manifest["agent"], context["phase"])
+        invoke = invoke_codex if chosen["provider"] == "codex" else invoke_claude
+        event = {"phase": context["phase"], **chosen}
+        entry.setdefault("phases", []).append(event)
+        raw, _ = guarded_invoke(view, root, invoke, {**context, **chosen}, call, timeout_seconds, event=event)
         return PHASES[context["phase"]][2](raw)
 
     save()
@@ -411,7 +410,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                 return finish("needs_input", "environment_setup",
                               message="The environment setup failed; inspect environment.steps and its record.")
         python = environment_python(root, manifest)
-        use_claude = manifest["agent"].get("workflow", "codex") == "claude-codex"
+        with_review = manifest["agent"].get("workflow", "codex") != "codex"
         state = current_state(manifest, verification_cli(root, manifest, "run"))
         latest = latest_attempts(root)
         statuses = {status["id"]: status["status"] for status in state["requirements"]}
@@ -419,7 +418,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         order = requirement_order(requirements)
         for requirement in order:
             # A stale approval needs only a review, which waits for the final fingerprint below.
-            if statuses[requirement["id"]] == "passed" and approved(latest.get(requirement["id"]), use_claude):
+            if statuses[requirement["id"]] == "passed" and approved(latest.get(requirement["id"]), with_review):
                 report["requirements"].append({"id": requirement["id"], "cause": "development",
                                                "status": "already_completed"})
                 continue
@@ -444,7 +443,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
             if missing:
                 slots = [{"requirement": r["id"], "domain": r.get("domain"), "description": r["description"],
                           "path": slot(r)[1], **rewrites.get(r["id"], {})} for r in missing]
-                response = claude("writer", {"phase": "qa", "slots": slots, "outputs": manifest.get("outputs", [])},
+                response = call_qa("writer", {"phase": "qa", "slots": slots, "outputs": manifest.get("outputs", [])},
                                   folder, view)
                 if response["outcome"] == "needs_input":
                     return finish("needs_input", "agent_question", question=response["question"],
@@ -502,7 +501,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                     raise AgentError("inputs_changed", "QA modules changed between their run and the judge's copy; "
                                      "rerun to judge the current modules.", status="needs_input", changed_files=changed)
                 failures = [judged_failure(r, *slot(r), results[r["id"]]) for r in judged]
-                judgment = claude("judge", {"phase": "qa_judge", "failures": failures}, folder, view)
+                judgment = call_qa("judge", {"phase": "qa_judge", "failures": failures}, folder, view)
                 judged_verdicts = {verdict["check"]: verdict for verdict in judgment["verdicts"]}
                 if (len(judged_verdicts) != len(judgment["verdicts"])
                         or set(judged_verdicts) != {slot(r)[0] for r in judged}):
@@ -580,9 +579,9 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         latest = latest_attempts(root)
         for requirement in requirements:
             attempt = latest.get(requirement["id"])
-            if use_claude and approved(attempt, True) and attempt.get("review_fingerprint") != fixed:
+            if with_review and approved(attempt, True) and attempt.get("review_fingerprint") != fixed:
                 attempt = develop(requirement["id"], "final_review", attempt, final)
-            if not approved(attempt, use_claude) or use_claude and attempt.get("review_fingerprint") != fixed:
+            if not approved(attempt, with_review) or with_review and attempt.get("review_fingerprint") != fixed:
                 return finish(attempt["status"], attempt["reason"], requirement=requirement["id"],
                               verification_record=record, **details(attempt))
         try:

@@ -8,6 +8,7 @@ from .agent import run_agent
 from .auto import run_auto
 from .spec import run_init
 from .doctor import run_doctor
+from .startup import add_startup_options, startup_options
 
 
 class Parser(argparse.ArgumentParser):
@@ -22,7 +23,7 @@ def main():
     initializer = commands.add_parser("init", help="create a new Python project contract and TDD scaffold from a brief")
     initializer.add_argument("--brief", type=Path, required=True, help="UTF-8 requirements file, relative to the current directory")
     initializer.add_argument("--timeout-seconds", type=int, default=300, help="timeout for each AI invocation")
-    initializer.add_argument("--environment", type=Path, help="JSON file with human-defined setup commands and network")
+    initializer.add_argument("--environment", type=Path, help="JSON file with workflow, models, setup commands and network")
     doctor = commands.add_parser("doctor", help="check local CLIs, login and project setup without model calls")
     doctor.add_argument("--provider", choices=("all", "codex", "claude"), default="all")
     commands.add_parser("check", help="validate the project contract without running tests")
@@ -38,16 +39,19 @@ def main():
     auto.add_argument("--brief", type=Path, help="start a new project from this UTF-8 requirements file")
     auto.add_argument("--max-attempts", type=int, default=3, help="maximum implementation attempts and QA rollbacks")
     auto.add_argument("--timeout-seconds", type=int, default=300, help="timeout for each AI invocation")
-    auto.add_argument("--environment", type=Path, help="with --brief: JSON file with setup commands and network")
+    auto.add_argument("--environment", type=Path, help="with --brief: JSON file with workflow, models, setup commands and network")
+    for subcommand in (initializer, auto):
+        add_startup_options(subcommand)
     try:
         args = parser.parse_args()
+        options = startup_options(args) if args.command in ('init', 'auto') else {}
         root = args.root.resolve()
         if args.command == "doctor":
             result = run_doctor(root, args.provider)
         elif args.command == "init":
-            result = run_init(root, args.brief, args.timeout_seconds, args.environment)
+            result = run_init(root, args.brief, args.timeout_seconds, args.environment, **options)
         elif args.command == "auto":
-            result = run_auto(root, args.brief, args.max_attempts, args.timeout_seconds, args.environment)
+            result = run_auto(root, args.brief, args.max_attempts, args.timeout_seconds, args.environment, **options)
         else:
             manifest = load_manifest(root)
             current = fingerprint(root, manifest)

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -164,6 +165,14 @@ def is_text(value):
     return isinstance(value, str) and bool(value.strip()) and "\0" not in value
 
 
+def compact(text):
+    return re.sub(r"\s+", "", text)
+
+
+def quoted(brief, quote):
+    return compact(quote) in compact(brief)
+
+
 def text_list(value, label):
     require(isinstance(value, list) and bool(value) and all(is_text(v) for v in value),
             f"{label} must be a nonempty array of nonempty strings")
@@ -255,7 +264,7 @@ def load_manifest(root):
     text_list(data["inputs"], "inputs")
     definitions = {
         "domains": ({"id", "description", "code_paths"}, set()),
-        "requirements": ({"id", "description"}, {"domain", "depends_on"}),
+        "requirements": ({"id", "description"}, {"domain", "depends_on", "route", "route_reason"}),
         "scenarios": ({"id", "requirement", "given", "when", "then"}, set()),
         "checks": ({"id", "kind", "scenarios", "command"}, {"timeout_seconds", "runner"}),
     }
@@ -270,6 +279,9 @@ def load_manifest(root):
             fields(item, required, optional, name)
             for key in required - {"scenarios", "command", "code_paths"}:
                 require(is_text(item[key]), f"{name}.{key} must be a nonempty string")
+            if name == "requirements" and ("route" in item or "route_reason" in item):
+                require(item.get("route") in ("2", "3") and is_text(item.get("route_reason")),
+                        "Invalid acceptance route or missing route reason")
             require(item["id"] not in all_ids, f"duplicate ID: {item['id']}")
             all_ids.add(item["id"])
             indexes[name][item["id"]] = item
@@ -326,9 +338,10 @@ def load_manifest(root):
     scopes = {}
     if "agent" in data:
         settings = data["agent"]
-        fields(settings, {"code_paths", "test_paths"}, {"workflow", "network"}, "agent")
-        require(settings.get("workflow", "codex") in ("codex", "claude-codex"),
-                "agent.workflow must be codex or claude-codex")
+        fields(settings, {"code_paths", "test_paths"}, {"workflow", "network", "models"}, "agent")
+        require(settings.get("workflow", "codex") in ("codex", "claude-codex", "codex-claude"),
+                "agent.workflow must be codex, claude-codex or codex-claude")
+        validate_models(settings.get("models", {}))
         require(type(settings.get("network", False)) is bool, "agent.network must be true or false")
         for name in ("code_paths", "test_paths"):
             scopes[name] = scope_paths(settings[name], f"agent.{name}")
@@ -452,13 +465,43 @@ def setup_summary(record):
             "steps": [{key: step[key] for key in ("id", "status", "reason", "exit_code")} for step in record["steps"]]}
 
 
+EFFORTS = {
+    "codex": ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"),
+    "claude": ("low", "medium", "high", "xhigh", "max"),
+}
+
+
+TIERS = ("upper", "other")
+
+
+def validate_models(models):
+    fields(models, set(), {"codex", "claude"}, "models")
+    for provider, tiers in models.items():
+        fields(tiers, set(), set(TIERS), f"models.{provider}")
+        for tier, options in tiers.items():
+            name = f"models.{provider}.{tier}"
+            fields(options, set(), {"model", "effort"}, name)
+            if "model" in options:
+                require(is_text(options["model"]) and not options["model"].startswith("-"),
+                        f"{name}.model must be a model ID or alias")
+            if "effort" in options:
+                levels = EFFORTS[provider]
+                require(options["effort"] in levels, f"{name}.effort must be one of {', '.join(levels)}")
+
+
 def read_settings_file(path):
-    """A human-written {setup?, timeout_seconds?, network?, outputs?} file for init and auto."""
+    """Human-written environment and model settings for init and auto."""
     data = read_json(path)
-    fields(data, set(), {"setup", "timeout_seconds", "network", "outputs"}, "settings file")
-    require(bool(data), "settings file: give setup, network or outputs")
+    fields(data, set(), {"setup", "timeout_seconds", "network", "outputs", "workflow", "models"}, "settings file")
+    require(bool(data), "settings file: provide at least one setting")
     settings = {"network": data.get("network", False)}
     require(type(settings["network"]) is bool, "settings file: network must be true or false")
+    if "workflow" in data:
+        require(data["workflow"] in ("claude-codex", "codex-claude"), "init requires a two-provider workflow")
+        settings["workflow"] = data["workflow"]
+    if "models" in data:
+        validate_models(data["models"])
+        settings["models"] = data["models"]
     if "setup" in data or "timeout_seconds" in data:
         settings["environment"] = {key: data[key] for key in ("setup", "timeout_seconds") if key in data}
         validate_environment(settings["environment"])

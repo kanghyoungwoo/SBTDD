@@ -4,7 +4,7 @@ description: Prepare a testable brief and operate this SDD/BDD/TDD Harness throu
 ---
 
 Use the common Harness CLI as the source of execution evidence. This skill coordinates the
-outer conversation; the harness itself invokes Claude for design/review and Codex for code.
+outer conversation; read the project's workflow to identify the designer and implementer. The default is Claude design/review and Codex implementation. For reversed roles or model/effort selection, use the [settings example](../../../examples/swapped-models.json) with `--environment` at init, or the existing manifest's `agent` settings. From chat, pass the user's choices with `--workflow` and `--{codex|claude}-{upper|other}-{model|effort}`, where `upper` covers the items marked (상위권장) and `other` the rest; `--interactive` needs a real terminal, so suggest it only when the user runs the command themselves. Changing models or effort later makes recorded results stale and requires new reviews.
 
 ## Establish the task
 
@@ -31,6 +31,9 @@ put this skill or other setup files inside a new target before `init`.
 python -B -m harness --root PROJECT doctor
 python -B -m harness --root PROJECT init --brief ABSOLUTE_BRIEF_PATH
 ```
+
+For spec route selection, Then-to-assertion review (2), or Claude-authored acceptance modules (3),
+follow the [Claude acceptance instructions](acceptance.md).
 
 Inspect `status`, `reason`, `question`, `record` and `draft`. `ready` means every declared check
 reached an unimplemented source stub; it is not completed implementation. Read the generated
@@ -91,11 +94,11 @@ a new invocation starts with fresh verification of the current files.
 | --- | --- |
 | `passed` | Report the selected requirement, `project_status`, `review_status` and record path. A target pass can coexist with pre-existing unrelated failures. |
 | `agent_question` | Present the question with the specific conflicting requirement; apply the user's answer to the brief/contract only within their authorized scope. |
-| `red_not_observed`, `scaffold_not_red` | Compare expected, declared and observed Red IDs, `check_diagnostics` and `verification_record`. Do not manufacture failing tests. |
+| `red_not_observed`, `scaffold_not_red` | Compare expected, declared and observed Red IDs, `check_diagnostics` and `verification_record`. `scaffold_not_red` comes after init already returned each non-Red check to its test writer twice. Do not manufacture failing tests. |
 | `scope_changed`, `contract_changed` | Show `changed_files`; review the actual diff. Do not silently restore source or weaken the allowed scope. |
 | `evidence_changed` | Stop trusting history. Inspect `integrity_record`, changed evidence and preserved incident logs. Repair or quarantine affected records before removing the marker and rerunning checks. Never delete the marker just to continue. |
 | `interrupted` | Inspect changes and saved phase status before a fresh run. No automatic rollback or session resume is implied. |
-| `invalid_response` | One format-only repair has already been attempted. Inspect original logs and `repair/`; do not blindly repeat implementation. |
+| `invalid_response` | One format-only repair has already been attempted. Inspect original logs and `repair/`; do not blindly repeat implementation. In init it also means a spec-review `coverage` quote or a `derived_from_brief` decision basis is not in the brief, or coverage names an unknown SCN. |
 | `agent_exit`, `agent_timeout`, `verification_setup` | Read phase logs or the verification record, then use doctor for local setup issues. Do not loop on authentication, usage limits or timeouts. |
 | `no_progress`, `attempt_limit`, `review_rejected` | Explain remaining failed checks or actionable review findings; do not keep extending the attempt limit without addressing the cause. |
 | `spec_rejected` | Show the last spec review findings and clarify the brief with the user before a new init. |

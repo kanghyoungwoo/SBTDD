@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from harness.__main__ import main
 from tests import test_cli, test_roles
-from tests.test_init import order_scaffold, order_specification, spec_review
+from tests.test_init import CONFIRM_TEST, REJECT_TEST, assertion_review, order_scaffold, order_specification, spec_review
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -77,15 +77,25 @@ class Models:
         self.calls.append((provider, context["phase"], context))
         if self.stop(context):
             raise KeyboardInterrupt
+        builder = context["phase"] in ("spec_review", "scaffold", "tests", "implement")
+        answer = self.codex(Path(root), context) if builder else self.claude(context)
         if provider == "codex":
-            return json.dumps(self.codex(Path(root), context))
+            return json.dumps(answer)
         return json.dumps({"type": "result", "subtype": "success", "is_error": False,
-                           "structured_output": self.claude(context)})
+                           "structured_output": answer})
 
     def claude(self, context):
         phase = context["phase"]
+        if phase in ("assertion_review", "acceptance_review"):
+            return assertion_review(context)
         if phase == "spec":
-            return order_specification()
+            spec = order_specification()
+            if context["provider"] == "codex":
+                spec["requirements"][0].update(route="3", route_reason="Order confirmation is observed through the API")
+            return spec
+        if phase == "acceptance_author":
+            content = {"SCN-CONFIRM": CONFIRM_TEST, "SCN-REJECT": REJECT_TEST}[context["scenario"]["id"]]
+            return {"content": content, "question": ""}
         if phase == "design":
             return test_roles.design()
         if phase == "review":
@@ -104,7 +114,7 @@ class Models:
     def codex(self, root, context):
         phase = context["phase"]
         if phase == "spec_review":
-            return spec_review()
+            return spec_review(context=context)
         if phase == "scaffold":
             return order_scaffold(root, context, None, None)
         if phase == "implement":
@@ -142,6 +152,45 @@ class OrderStockReleaseTests(unittest.TestCase):
         ready = self.harness(models, "init", "--brief", str(BRIEF))
         self.assertEqual(ready["status"], "ready", ready)
         return ready, self.harness(models, "auto")
+
+    def test_swapped_workflow_from_brief_through_qa(self):
+        settings = {"workflow": "codex-claude", "models": {
+            "codex": {"upper": {"model": "codex-upper", "effort": "high"},
+                      "other": {"model": "codex-other", "effort": "medium"}},
+            "claude": {"upper": {"model": "claude-upper", "effort": "high"},
+                       "other": {"model": "claude-other", "effort": "low"}}}}
+        options = self.root.parent / "settings.json"
+        options.write_text(json.dumps({"models": {"claude": {"upper": {"model": "claude-upper"}}}}), encoding="utf-8")
+        models = Models()
+        commands = []
+
+        def invoke(root, command, prompt, directory, timeout, label):
+            commands.append(command)
+            return models(root, command, prompt, directory, timeout, label)
+
+        result = self.harness(invoke, "auto", "--brief", str(BRIEF), "--environment", str(options),
+                              "--workflow", "codex-claude", "--codex-upper-model", "codex-upper",
+                              "--codex-upper-effort", "high", "--codex-other-model", "codex-other",
+                              "--codex-other-effort", "medium", "--claude-upper-effort", "high",
+                              "--claude-other-model", "claude-other", "--claude-other-effort", "low")
+        self.assertEqual(result["reason"], "qa_verified", result)
+        self.assertEqual(self.record("harness.json")["agent"]["models"], settings["models"])
+        expected = {"spec": "codex", "spec_review": "claude", "scaffold": "claude", "assertion_review": "codex",
+                    "acceptance_author": "codex", "acceptance_review": "claude", "design": "codex", "tests": "claude",
+                    "implement": "claude", "review": "codex", "qa": "codex", "qa_judge": "codex"}
+        other = {"design", "scaffold", "tests", "implement"}
+        self.assertEqual({phase: provider for provider, phase, _ in models.calls}, expected)
+        for (provider, phase, _), command in zip(models.calls, commands):
+            self.assertEqual(provider, expected[phase])
+            chosen = settings["models"][provider]["other" if phase in other else "upper"]
+            self.assertEqual(command[command.index("--model") + 1], chosen["model"], phase)
+            if provider == "codex":
+                self.assertIn(f'model_reasoning_effort="{chosen["effort"]}"', command)
+                self.assertEqual(command[command.index("--sandbox") + 1], "read-only")
+            else:
+                self.assertEqual(command[command.index("--effort") + 1], chosen["effort"], phase)
+                self.assertEqual("Edit" in command[command.index("--tools") + 1],
+                                 phase not in ("spec_review", "acceptance_review"), phase)
 
     def test_example_runs_stock_before_order_through_judged_qa(self):
         models = Models()

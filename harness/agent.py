@@ -10,6 +10,7 @@ import tempfile
 import time
 import uuid
 
+from .providers import observed_settings, phase_contract, selection, WRITE_PHASES
 from .core import (HarnessError, fields, fingerprint, input_files, is_output, is_text, prepare_environment,
                    require, setup_summary, status_from_latest)
 from .guard import changed_paths, check_integrity, mark_integrity_violation, plain_path, tree_snapshot
@@ -43,7 +44,7 @@ outputs patterns; never write anywhere else in the project.
 In phase 'implement', change only the context's code_paths, which are limited to the
 requirement's domain when the contract defines domains. Preserve all tests. Implement the smallest fix,
 then refactor only if needed and keep behavior covered. Fix any regressions your change causes.
-Use the supplied Claude design and review findings when present, within the existing contract.
+Use the supplied design and review findings when present, within the existing contract.
 The harness will run the checks independently; your 'continue' response is not a pass verdict.
 Return schema-valid JSON. Use needs_input when a requirement or protected file must change.
 For tests/continue, red_check_ids must identify the relevant checks expected to fail.
@@ -63,7 +64,7 @@ Place each domain's code only inside that domain's code_paths in the contract (f
 src/inventory/api.py imported as src.inventory.api). Domains use only each other's public APIs.
 Use importable API stubs that raise NotImplementedError in src/ for unimplemented behavior.
 Do not implement business behavior yet. Constructors may initialize required simple state.
-For EACH scenario, create its exact test_files path with concrete unittest business assertions
+For each entry in test_files (route 2 only), create the module at its exact path with concrete unittest business assertions
 covering the scenario's Given/When/Then, importing the API via src (for example src.inventory.api).
 After performing the When, each test checks every result its Then states, reading the return value
 or error, the changed state and the state that must stay unchanged through public APIs (one tuple
@@ -72,6 +73,9 @@ Tests must assert expected behavior, not expect NotImplementedError, missing imp
 Do not use self.fail placeholders, skips, expectedFailure, subTest, mocks of the implementation,
 or artificial failures. Each test must reach the source stub and fail with NotImplementedError
 raised from the code_paths of its scenario's domain. Do not use absolute paths or depend on this temporary project location.
+If review_findings or red_failure is supplied, correct only the assigned test file to resolve them;
+keep all stubs untouched. red_failure holds the harness Red rule and the output of the check.
+Leave route 3 test modules as supplied by the acceptance author. When test_files is empty, create only the stubs.
 The harness runs one unittest discovery command per scenario and will independently check Red.
 Return the standard JSON response. For continue, red_check_ids must include ALL check IDs.
 Use needs_input with a precise question if the contract or project environment is insufficient.
@@ -151,19 +155,18 @@ def invoke_codex(root, context, directory, timeout):
     executable = shutil.which("codex")
     if executable is None:
         raise AgentError("agent_missing", "Codex CLI is not on PATH. Install it and run 'codex login'.")
-    if context["phase"] == "spec_review":
-        from .spec import SPEC_REVIEW_INSTRUCTIONS, SPEC_REVIEW_SCHEMA, validate_spec_review
-        instructions, schema, validate, sandbox = (SPEC_REVIEW_INSTRUCTIONS, SPEC_REVIEW_SCHEMA,
-                                                   validate_spec_review, "read-only")
-    else:
-        instructions = SCAFFOLD_INSTRUCTIONS if context["phase"] == "scaffold" else INSTRUCTIONS
-        schema, validate, sandbox = RESPONSE_SCHEMA, validate_response, "workspace-write"
+    instructions, schema, validate = phase_contract(context["phase"], "codex")
+    sandbox = "workspace-write" if context["phase"] in WRITE_PHASES else "read-only"
     prompt = instructions + "\nContext:\n" + json.dumps(context, ensure_ascii=False, indent=2)
     (directory / "prompt.txt").write_text(prompt, encoding="utf-8")
     write_json(directory / "schema.json", schema)
     command = [executable, "--ask-for-approval", "never", "exec", "--sandbox", sandbox,
                "--ephemeral", "--skip-git-repo-check", "--color", "never",
                "--output-schema", str(directory / "schema.json"), "-"]
+    if "model" in context:
+        command[4:4] = ["--model", context["model"]]
+    if "effort" in context:
+        command[4:4] = ["-c", "model_reasoning_effort=" + json.dumps(context["effort"])]
     if sandbox == "workspace-write" and context.get("network") is True:
         # Only a human can set agent.network, because AI calls cannot change harness.json.
         command[4:4] = ["-c", "sandbox_workspace_write.network_access=true"]
@@ -241,7 +244,7 @@ def snapshot(root, manifest=None):
 
 
 def guarded_invoke(root, evidence_root, invoke, context, directory, timeout, allowed=(), add_only=False,
-                   ignore=None):
+                   ignore=None, event=None):
     """Keep provider artifacts separate while checking workspace and evidence changes.
 
     ignore(name) marks generated paths (declared outputs) that neither count as changes nor as violations.
@@ -278,6 +281,10 @@ def guarded_invoke(root, evidence_root, invoke, context, directory, timeout, all
                                  integrity_record=(evidence / "integrity-violation.json").relative_to(evidence_root).as_posix())
             # Only the harness copies prompt, schema, logs and response into the evidence folder.
             copy_artifacts(staging, directory)
+            if event is not None:
+                event["observed"] = observed_settings(event["provider"], directory)
+                if (directory / "repair").is_dir():
+                    event["repair_observed"] = observed_settings(event["provider"], directory / "repair")
             if "harness.json" in changed and context["phase"] != "scaffold":
                 raise AgentError("contract_changed", "The project contract changed.", status="needs_input",
                                  changed_files=changed)
@@ -409,8 +416,8 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
     require(requirement is None or any(r["id"] == requirement for r in manifest["requirements"]),
             f"Unknown requirement: {requirement}")
     workflow = manifest["agent"].get("workflow", "codex")
-    require(workflow in ("codex", "claude-codex"), "Unknown agent workflow")
-    use_claude = workflow == "claude-codex"
+    require(workflow in ("codex", "claude-codex", "codex-claude"), "Unknown agent workflow")
+    with_review = workflow != "codex"
     design, review = None, last_review(previous)
     started = datetime.now(timezone.utc)
     session_id = started.strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
@@ -420,7 +427,7 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
     report = {"schema_version": 1, "command": "agent", "session_id": session_id,
               "project_root": str(root), "record": (directory / "run.json").relative_to(root).as_posix(),
               "started_at": started.isoformat(), "status": "running", "requirement": requirement,
-              "workflow": workflow, "review_status": "unverified" if use_claude else "not_requested",
+              "workflow": workflow, "review_status": "unverified" if with_review else "not_requested",
               "attempts": 0, "max_attempts": max_attempts, "project_status": "unverified", "phases": []}
 
     def save():
@@ -453,15 +460,19 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
                                 and (r["id"] in check_ids or r["id"] in regressions)]}
         call_directory = directory / ("tests" if phase == "tests" else f"implement-{attempt}")
         call_directory.mkdir()
-        event = {"phase": phase, "provider": "codex", "attempt": attempt, "status": "running"}
+        from .claude import invoke_claude
+        chosen = selection(manifest["agent"], phase)
+        context.update(chosen)
+        invoke = invoke_codex if chosen["provider"] == "codex" else invoke_claude
+        event = {"phase": phase, **chosen, "attempt": attempt, "status": "running"}
         report["phases"].append(event)
-        if use_claude and phase == "implement":
+        if with_review and phase == "implement":
             report["review_status"] = "unverified"
         save()
         try:
-            raw, changed = guarded_invoke(root, root, invoke_codex, context, call_directory, timeout_seconds,
+            raw, changed = guarded_invoke(root, root, invoke, context, call_directory, timeout_seconds,
                                           manifest["agent"]["test_paths"] if phase == "tests" else code_paths,
-                                          add_only=phase == "tests", ignore=lambda name: is_output(manifest, name))
+                                          add_only=phase == "tests", ignore=lambda name: is_output(manifest, name), event=event)
             response = validate_response(raw)
         except AgentError as error:
             event.update(status="error", reason=error.reason, message=str(error), **error.details)
@@ -474,7 +485,7 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
             raise AgentError("agent_question", response["summary"], status="needs_input", question=response["question"])
         return response, changed
 
-    def call_claude(phase, attempt, feedback):
+    def call_reviewer(phase, attempt, feedback):
         from .claude import invoke_claude, validate_design, validate_review
         expected = feedback["fingerprint_after"]
         if fingerprint(root, manifest) != expected:
@@ -492,13 +503,16 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
             context["changed_files"], context["diff_path"] = write_diff(root, manifest, original, call_directory)
             if final is not None:
                 context["diff_since"] = previous["record"]
-        event = {"phase": phase, "provider": "claude", "attempt": attempt, "status": "running",
+        chosen = selection(manifest["agent"], phase)
+        context.update(chosen)
+        invoke = invoke_codex if chosen["provider"] == "codex" else invoke_claude
+        event = {"phase": phase, **chosen, "attempt": attempt, "status": "running",
                  "fingerprint": expected, "run_id": feedback["run_id"]}
         report["phases"].append(event)
         save()
         try:
             validate = validate_design if phase == "design" else validate_review
-            raw, changed = guarded_invoke(root, root, invoke_claude, context, call_directory, timeout_seconds)
+            raw, changed = guarded_invoke(root, root, invoke, context, call_directory, timeout_seconds, event=event)
             response = validate(raw)
         except AgentError as error:
             event.update(status="error", reason=error.reason, message=str(error), **error.details)
@@ -549,11 +563,11 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
             requirement = next((r["id"] for r in state["requirements"] if r["status"] != "passed"), None)
         report["requirement"] = requirement
         if requirement is None:
-            if use_claude:
-                return finish("needs_input", "requirement_required", question="All checks pass. Which --requirement should Claude review?")
+            if with_review:
+                return finish("needs_input", "requirement_required", question="All checks pass. Which --requirement should the reviewer inspect?")
             return finish("passed", "already_passed")
         target_passed = next(r["status"] for r in state["requirements"] if r["id"] == requirement) == "passed"
-        if target_passed and not use_claude:
+        if target_passed and not with_review:
             return finish("passed", "already_passed")
         target = next(r for r in manifest["requirements"] if r["id"] == requirement)
         domain = next((d for d in manifest.get("domains", []) if d["id"] == target.get("domain")), None)
@@ -565,19 +579,19 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
         check_ids = {c["id"] for c in checks}
         if any(r["reason"] != "exit_code" for r in baseline["results"] if r["id"] in check_ids):
             return finish("needs_input", "verification_setup", message="Resolve test launch errors or timeouts first; see check_diagnostics and verification_record.")
-        if use_claude:
+        if with_review:
             original = {p.relative_to(root).as_posix(): p.read_bytes() for p in input_files(root, manifest)}
             if final is not None:
                 original = reviewed_inputs(root, previous)
-                review = call_claude("review", 0, baseline)
+                review = call_reviewer("review", 0, baseline)
                 if review["verdict"] == "approved":
                     return finish("passed", "verified_reviewed")
                 return finish("failed", "review_rejected")
             if previous is None:
                 review = last_review(latest_attempts(root, exclude=directory).get(requirement))
-            design = call_claude("design", 0, baseline)
+            design = call_reviewer("design", 0, baseline)
             if target_passed and not (review and review["verdict"] == "changes_requested"):
-                review = call_claude("review", 0, baseline)
+                review = call_reviewer("review", 0, baseline)
                 if review["verdict"] == "approved":
                     return finish("passed", "verified_reviewed")
         response, _ = call_agent("tests", 0, baseline, [])
@@ -603,11 +617,11 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
             regressions = [r["id"] for r in feedback["results"] if r["id"] in originally_passed and r["status"] != "passed"]
             target_status = next(r["status"] for r in state["requirements"] if r["id"] == requirement)
             if target_status == "passed" and not regressions:
-                if not use_claude:
+                if not with_review:
                     return finish("passed", "verified")
                 if not changed and review is not None and review["verdict"] == "changes_requested":
                     return finish("failed", "no_progress", regressions=regressions)
-                review = call_claude("review", attempt, feedback)
+                review = call_reviewer("review", attempt, feedback)
                 if review["verdict"] == "approved":
                     return finish("passed", "verified_reviewed")
             if not changed:
