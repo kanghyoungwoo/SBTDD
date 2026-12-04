@@ -382,6 +382,7 @@ def run_init(root, brief_path, timeout_seconds=300, environment_path=None, *, se
     require(type(timeout_seconds) is int and timeout_seconds > 0, "timeout-seconds must be a positive integer")
     if settings is None:
         settings = read_settings_file(environment_path) if environment_path else {}
+    settings = {"workflow": "claude-codex", **settings}
     environment = settings.get("environment")
     brief_path = brief_path.resolve()
     brief_bytes = brief_path.read_bytes()

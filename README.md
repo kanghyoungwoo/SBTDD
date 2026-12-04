@@ -109,13 +109,13 @@ python -B -m harness --root ../NewProject init --brief examples/new_project_brie
 | 명세·분기 제안, 2번 단언 검토, 3번 인수 테스트 작성, 개발 설계·구현 검토, 독립 QA 작성·판정 | Claude | Codex |
 | 명세 검수·분기 확정, 3번 인수 테스트 검토, 스텁·2번 테스트 작성 및 수정, 개발 테스트·구현 | Codex | Claude |
 
-각 CLI의 모델과 effort는 화면에서 (상위권장)으로 표시된 `upper` 항목과 나머지 `other` 항목에 따로 지정합니다. `upper`는 명세·인수 테스트·단언 검토·리뷰·QA 작성과 판정·명세 검수·인수 테스트 검토이고, `other`는 설계·스텁·테스트·구현입니다. [반대 배치 설정 예시](examples/swapped-models.json)는 Codex의 `upper`에 `gpt-6.2-astra`와 `high`, `other`에 `gpt-6.2-sol`과 `medium`을, Claude의 `upper`에 `opus`, `other`에 `sonnet`을 모두 `high`로 지정합니다. 생략한 값은 해당 CLI의 기본 설정을 따릅니다. Claude의 `opus`, `sonnet` 별칭은 최신 버전을 가리키지만 Codex는 모델 ID만 받으므로 새 버전이 나오면 ID를 직접 바꿔야 합니다. 계정에서 사용 가능한 모델 ID나 별칭과 그 모델이 지원하는 effort를 사용하세요. 예시를 실행하려면:
+각 CLI의 모델과 effort는 화면에서 (상위권장)으로 표시된 `upper` 항목과 나머지 `other` 항목에 따로 지정합니다. `upper`는 명세·인수 테스트·단언 검토·리뷰·QA 작성과 판정·명세 검수·인수 테스트 검토이고, `other`는 설계·스텁·테스트·구현입니다. [반대 배치 설정 예시](examples/swapped-models.json)는 Codex의 `upper`에 `gpt-6.2-astra`와 `high`, `other`에 `gpt-6.2-sol`과 `medium`을, Claude의 `upper`에 `opus`, `other`에 `sonnet`을 모두 `high`로 지정합니다. 2번 배치에서 생략한 값은 해당 CLI의 기본 설정을 따릅니다. Claude의 `opus`, `sonnet` 별칭은 최신 버전을 가리키지만 Codex는 모델 ID만 받으므로 새 버전이 나오면 ID를 직접 바꿔야 합니다. 계정에서 사용 가능한 모델 ID나 별칭과 그 모델이 지원하는 effort를 사용하세요. 예시를 실행하려면:
 
 ~~~powershell
 python -B -m harness --root PROJECT auto --brief BRIEF_PATH --environment examples/swapped-models.json
 ~~~
 
-터미널에서는 `--interactive`로 배치와 각 CLI의 모델·effort를 화면에서 고를 수 있습니다. 채팅이나 자동화에서는 같은 값을 `--workflow`와 `--{codex|claude}-{upper|other}-{model|effort}` 형태의 플래그(예: `--claude-upper-model opus`)로 넘깁니다. 아무것도 입력하지 않으면 기본 배치와 각 CLI의 기본 설정을 씁니다.
+터미널에서는 `--interactive`로 배치와 각 CLI의 모델·effort를 화면에서 고를 수 있습니다. 채팅이나 자동화에서는 같은 값을 `--workflow`와 `--{codex|claude}-{upper|other}-{model|effort}` 형태의 플래그(예: `--claude-upper-model opus`)로 넘깁니다. 배치를 생략하면 1번 `claude-codex`를 사용합니다. 1번 배치의 `upper`와 `other` 모두 생략한 모델과 effort에 Harness 기본값을 적용합니다. Claude는 `claude-opus-5-5`와 `high`, Codex는 `gpt-6.2-astra`와 `medium`입니다. 모델과 effort는 각각 지정한 값이 우선합니다.
 
 ~~~powershell
 python -B -m harness --root PROJECT init --brief BRIEF_PATH --interactive
@@ -123,7 +123,7 @@ python -B -m harness --root PROJECT init --brief BRIEF_PATH --interactive
 
 화면의 (상위권장)은 실수를 뒤 단계가 잡아내지 못하는 작업입니다. 명세·인수 테스트·리뷰·QA 판정은 합격 기준을 만들고, 명세 검수는 그 기준의 결함을 찾는 마지막 단계이므로 상위 모델이나 높은 effort를 권장합니다. 테스트·구현은 검사가 결과를 확인하고 재시도하므로 낮은 설정도 쓸 수 있습니다.
 
-선택한 값은 `harness.json`의 `agent`에 저장되어 지문에 포함됩니다. 나중에 모델이나 effort를 바꾸면 기존 검사 결과는 stale이 되고 리뷰 승인도 다시 받아야 합니다.
+직접 지정한 값은 `harness.json`의 `agent`에 저장되어 지문에 포함됩니다. 나중에 모델이나 effort를 바꾸면 기존 검사 결과는 stale이 되고 리뷰 승인도 다시 받아야 합니다.
 
 이하 단계 설명과 다이어그램은 기본 배치를 기준으로 합니다. 두 배치 모두 공통 CLI가 Red·Green을 검증합니다.
 

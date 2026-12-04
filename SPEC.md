@@ -182,7 +182,7 @@ SPEC.md 끝에 "원본 요구 추적" 표를 덧붙이므로 Red 지문과 배�
 SPEC.md는 설계·요구사항·BDD의 문서, harness.json은 실행 가능한 계약이다. 추적 입력은
 이 두 Markdown 파일과 src/, tests/이며 workflow는 claude-codex다.
 
-사람이 설정한 `workflow`는 명세 작성자와 구현자 순서로 두 CLI를 배정한다. `claude-codex`가 기본이고 `codex-claude`는 아래의 Claude와 Codex 담당을 모두 교환한다. 기존 단독 `agent` 흐름인 `codex`도 지원한다. `models`에는 CLI마다 `upper`와 `other` 단계 묶음의 모델 ID와 effort를 적는다. `upper`는 명세, 인수 테스트, 단언 검토, 리뷰, QA 작성과 판정, 명세 검수, 인수 테스트 검토이고 `other`는 설계, 스텁과 2번 테스트, 개발 테스트, 구현이다. 모델 ID와 effort는 호출하는 CLI를 따르며, 편집 권한·응답 스키마·검증 조건은 수행하는 단계를 따른다.
+사람이 설정한 `workflow`는 명세 작성자와 구현자 순서로 두 CLI를 배정한다. `claude-codex`가 기본이고 `codex-claude`는 아래의 Claude와 Codex 담당을 모두 교환한다. 기존 단독 `agent` 흐름인 `codex`도 지원한다. `models`에는 CLI마다 `upper`와 `other` 단계 묶음의 모델 ID와 effort를 적는다. `upper`는 명세, 인수 테스트, 단언 검토, 리뷰, QA 작성과 판정, 명세 검수, 인수 테스트 검토이고 `other`는 설계, 스텁과 2번 테스트, 개발 테스트, 구현이다. `claude-codex`에서 생략한 모델과 effort는 두 단계 묶음 모두 Claude에 `claude-opus-5-5`와 `high`, Codex에 `gpt-6.2-astra`와 `medium`을 적용한다. `codex-claude`에서 생략한 값은 각 CLI의 기본값을 따른다. 모델 ID와 effort는 호출하는 CLI를 따르며, 편집 권한·응답 스키마·검증 조건은 수행하는 단계를 따른다.
 
 요구사항별 `route`와 `route_reason`은 Claude가 제안하고 Codex가 명세 승인으로 확정한다. 3번은 실패 비용이 크고 관찰 계약이 안정된 경우에 선택한다. Claude가 해당 시나리오의 인수 테스트 원문을 반환하고 하네스가 고정 경로에 저장한다.
 

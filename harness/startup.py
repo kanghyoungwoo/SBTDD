@@ -3,7 +3,7 @@
 import sys
 
 from .core import EFFORTS, TIERS, HarnessError, read_settings_file, require, validate_models
-from .providers import ROLE_ITEMS
+from .providers import ROLE_ITEMS, model_defaults
 
 
 WORKFLOWS = ("claude-codex", "codex-claude")
@@ -45,17 +45,20 @@ def interactive_options():
         models = {}
         summary = []
         for provider, role, items in zip(workflow.split("-"), ROLES, ROLE_ITEMS):
+            defaults = model_defaults(workflow, provider)
+            model_default = defaults.get("model", "CLI 기본값")
+            effort_default = defaults.get("effort", "CLI 기본값")
             print(f"\n{NAMES[provider]} — {role}", file=sys.stderr)
             for tier in TIERS:
                 names = "·".join(name for name, item_tier, _ in items if item_tier == tier)
                 print(f"{TIER_NAMES[tier]} — {names}", file=sys.stderr)
                 while True:
-                    model = ask(f"{MODEL_PROMPTS[provider]} [Enter=CLI 기본값]")
+                    model = ask(f"{MODEL_PROMPTS[provider]} [Enter={model_default}]")
                     if not model.startswith("-"):
                         break
                     print("모델 ID는 '-'로 시작할 수 없습니다", file=sys.stderr)
                 while True:
-                    effort = ask(f"effort ({', '.join(EFFORTS[provider])}) [Enter=CLI 기본값]")
+                    effort = ask(f"effort ({', '.join(EFFORTS[provider])}) [Enter={effort_default}]")
                     if not effort or effort in EFFORTS[provider]:
                         break
                     print(f"지원하지 않는 effort입니다: {effort}", file=sys.stderr)
@@ -63,7 +66,7 @@ def interactive_options():
                 if options:
                     models.setdefault(provider, {})[tier] = options
                 summary.append(f"{NAMES[provider]} {TIER_NAMES[tier]} ({names}) — "
-                               f"{model or 'CLI 기본값'} / {effort or 'CLI 기본값'}")
+                               f"{model or model_default} / {effort or effort_default}")
         validate_models(models)
         print("\n" + "\n".join(summary), file=sys.stderr)
         while True:

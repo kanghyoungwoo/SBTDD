@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from harness.agent import AgentError
 from harness.core import HarnessError, fingerprint, load_manifest, project_status, validate_models
+from harness.providers import selection
 from harness.spec import run_init, validate_spec
 from harness.startup import interactive_options, startup_options
 
@@ -925,18 +926,31 @@ class StartupTests(unittest.TestCase):
             result = interactive_options()
         return result, screen.getvalue()
 
-    def test_enter_keeps_default_workflow_and_cli_defaults(self):
+    def test_enter_uses_pinned_workflow_defaults(self):
         result, screen = self.interact("", *DEFAULTS, "")
         self.assertEqual(result, ("claude-codex", {}))
         self.assertIn(f"[1] Claude {DESIGNER} / Codex {IMPLEMENTER}", screen)
         self.assertIn(f"[2] Codex {DESIGNER} / Claude {IMPLEMENTER}", screen)
         self.assertIn(f"\nClaude — {DESIGNER}\n상위권장 항목 — 명세·인수 테스트·단언 검토·리뷰·QA\n"
-                      "모델 ID 또는 별칭 (예: opus, sonnet, haiku) [Enter=CLI 기본값]", screen)
+                      "모델 ID 또는 별칭 (예: opus, sonnet, haiku) [Enter=claude-opus-5-5]", screen)
         self.assertIn("그 외 항목 — 설계\n모델 ID 또는 별칭", screen)
-        self.assertIn(f"\nCodex — {IMPLEMENTER}\n상위권장 항목 — 명세 검수·인수 테스트 검토\n모델 ID [Enter=CLI 기본값]", screen)
-        self.assertIn("그 외 항목 — 테스트·구현\n모델 ID [Enter=CLI 기본값]", screen)
-        self.assertIn("Claude 상위권장 항목 (명세·인수 테스트·단언 검토·리뷰·QA) — CLI 기본값 / CLI 기본값", screen)
-        self.assertIn("Codex 그 외 항목 (테스트·구현) — CLI 기본값 / CLI 기본값", screen)
+        self.assertIn(f"\nCodex — {IMPLEMENTER}\n상위권장 항목 — 명세 검수·인수 테스트 검토\n모델 ID [Enter=gpt-6.2-astra]", screen)
+        self.assertIn("그 외 항목 — 테스트·구현\n모델 ID [Enter=gpt-6.2-astra]", screen)
+        self.assertIn("[Enter=high]", screen)
+        self.assertIn("[Enter=medium]", screen)
+        self.assertIn("Claude 상위권장 항목 (명세·인수 테스트·단언 검토·리뷰·QA) — claude-opus-5-5 / high", screen)
+        self.assertIn("Codex 그 외 항목 (테스트·구현) — gpt-6.2-astra / medium", screen)
+
+    def test_first_layout_fills_only_blank_fields(self):
+        (workflow, models), screen = self.interact("1", "sonnet", "", "", "low", *DEFAULTS[4:], "")
+        settings = {"workflow": workflow, "models": models}
+        self.assertEqual(selection(settings, "spec"), {"provider": "claude", "model": "sonnet", "effort": "high"})
+        self.assertEqual(selection(settings, "design"),
+                         {"provider": "claude", "model": "claude-opus-5-5", "effort": "low"})
+        self.assertIn("sonnet / high", screen)
+        self.assertIn("claude-opus-5-5 / low", screen)
+        self.assertEqual(selection({"workflow": "codex-claude"}, "spec"), {"provider": "codex"})
+        self.assertEqual(selection({}, "implement"), {"provider": "codex"})
 
     def test_swapped_roles_take_each_tier_model_and_effort(self):
         result, screen = self.interact("2", "first", *DEFAULTS[1:], "1",

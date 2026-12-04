@@ -4,6 +4,10 @@ import json
 import re
 
 WRITE_PHASES = {"scaffold", "tests", "implement"}
+CLAUDE_CODEX_MODELS = {
+    "claude": {"model": "claude-opus-5-5", "effort": "high"},
+    "codex": {"model": "gpt-6.2-astra", "effort": "medium"},
+}
 # Start-screen items of the designer and the implementer roles. "upper" marks phases whose
 # mistakes no later phase catches; each tier takes its own model and effort.
 ROLE_ITEMS = (
@@ -20,11 +24,16 @@ ASSIGNMENT = {phase: (role, tier) for role, items in enumerate(ROLE_ITEMS)
 ASSIGNMENT.update(wiki_author=(1, "other"), wiki_review=(0, "upper"))
 
 
+def model_defaults(workflow, provider):
+    return CLAUDE_CODEX_MODELS[provider] if workflow == "claude-codex" else {}
+
+
 def selection(settings, phase):
     role, tier = ASSIGNMENT[phase]
-    swapped = settings.get("workflow") == "codex-claude"
-    provider = (("codex", "claude") if swapped else ("claude", "codex"))[role]
-    return {"provider": provider, **settings.get("models", {}).get(provider, {}).get(tier, {})}
+    workflow = settings.get("workflow")
+    provider = (("codex", "claude") if workflow == "codex-claude" else ("claude", "codex"))[role]
+    options = settings.get("models", {}).get(provider, {}).get(tier, {})
+    return {"provider": provider, **model_defaults(workflow, provider), **options}
 
 
 def observed_settings(provider, directory):

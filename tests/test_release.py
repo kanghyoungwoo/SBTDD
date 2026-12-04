@@ -153,6 +153,26 @@ class OrderStockReleaseTests(unittest.TestCase):
         self.assertEqual(ready["status"], "ready", ready)
         return ready, self.harness(models, "auto")
 
+    def test_default_workflow_passes_pinned_models_and_effort_to_both_clis(self):
+        models, commands = Models(), []
+
+        def invoke(root, command, prompt, directory, timeout, label):
+            commands.append(command)
+            return models(root, command, prompt, directory, timeout, label)
+
+        result = self.harness(invoke, "auto", "--brief", str(BRIEF))
+        self.assertEqual(result["reason"], "qa_verified", result)
+        self.assertTrue({"spec", "spec_review", "design", "implement", "qa"} <= {p for _, p, _ in models.calls})
+        for (provider, phase, _), command in zip(models.calls, commands):
+            with self.subTest(phase=phase):
+                self.assertIn("--model", command)
+                model = "claude-opus-5-5" if provider == "claude" else "gpt-6.2-astra"
+                self.assertEqual(command[command.index("--model") + 1], model)
+                if provider == "claude":
+                    self.assertEqual(command[command.index("--effort") + 1], "high")
+                else:
+                    self.assertIn('model_reasoning_effort="medium"', command)
+
     def test_swapped_workflow_from_brief_through_qa(self):
         settings = {"workflow": "codex-claude", "models": {
             "codex": {"upper": {"model": "codex-upper", "effort": "high"},
