@@ -1,7 +1,8 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import difflib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -45,6 +46,7 @@ In phase 'implement', change only the context's code_paths, which are limited to
 requirement's domain when the contract defines domains. Preserve all tests. Implement the smallest fix,
 then refactor only if needed and keep behavior covered. Fix any regressions your change causes.
 Use the supplied design and review findings when present, within the existing contract.
+Read BRIEF.md when present for confirmed clarifications. Ask if they conflict with the contract.
 The harness will run the checks independently; your 'continue' response is not a pass verdict.
 Return schema-valid JSON. Use needs_input when a requirement or protected file must change.
 For tests/continue, red_check_ids must identify the relevant checks expected to fail.
@@ -80,6 +82,13 @@ The harness runs one unittest discovery command per scenario and will independen
 Return the standard JSON response. For continue, red_check_ids must include ALL check IDs.
 Use needs_input with a precise question if the contract or project environment is insufficient.
 """
+
+
+RESOLUTIONS = {"type": "array", "items": {
+    "type": "object", "properties": {key: {"type": "string"} for key in ("id", "action")},
+    "required": ["id", "action"], "additionalProperties": False}}
+REWORK_SCHEMA = {**RESPONSE_SCHEMA, "properties": {**RESPONSE_SCHEMA["properties"], "resolutions": RESOLUTIONS},
+                 "required": [*RESPONSE_SCHEMA["required"], "resolutions"]}
 
 
 class AgentError(HarnessError):
@@ -118,6 +127,73 @@ def validate_response(value):
     return value
 
 
+def validate_rework(value, findings):
+    if not isinstance(value, dict) or not isinstance(value.get("resolutions"), list):
+        raise AgentError("invalid_response", "Implementation must report its action for every review finding ID.")
+    validate_response({key: item for key, item in value.items() if key != "resolutions"})
+    actions = value["resolutions"]
+    if (any(not isinstance(item, dict) or set(item) != {"id", "action"}
+            or not all(is_text(v) for v in item.values()) for item in actions)
+            or sorted(item["id"] for item in actions) != sorted(f["id"] for f in findings)):
+        raise AgentError("invalid_response", "Report exactly one nonempty action for each open finding ID.")
+    return value
+
+
+def track_findings(findings, seen):
+    ids = [finding["id"] for finding in findings]
+    if len(ids) != len(set(ids)):
+        raise AgentError("invalid_response", "Finding IDs must be unique within a review.")
+    repeated = sorted(seen.intersection(ids))
+    if repeated:
+        raise AgentError("repeated_finding", "Review raised the same finding twice: " + ", ".join(repeated),
+                         status="needs_input", repeated_ids=repeated, findings=findings,
+                         question="What behavior should resolve " + ", ".join(repeated) + "?")
+    seen.update(ids)
+
+
+def provider_failure(label, output, errors=""):
+    diagnostic = (errors[-4000:] + " " + output[-4000:]).strip()
+    try:
+        envelope = json.loads(output)
+    except ValueError:
+        envelope = {}
+    if not isinstance(envelope, dict):
+        envelope = {}
+    error = envelope.get("error", {})
+    error = error if isinstance(error, dict) else {"message": error}
+    # Inspect provider error fields, never a successful model's structured response or prompt.
+    message = " ".join(str(x) for x in (errors, error.get("code", ""), error.get("type", ""),
+                       error.get("message", ""), envelope.get("subtype", ""), envelope.get("result", "")
+                       if isinstance(envelope.get("result"), str) else "", "" if envelope else output))
+    if not re.search(r"\b(?:usage_limit_reached|rate_limit_error|rate_limit_exceeded|insufficient_quota|quota_exceeded|"
+                     r"(?:usage|subscription|rate|weekly|session|5.hour) limits? (?:reached|exceeded)|"
+                     r"(?:hit|reached|exceeded) (?:your |the |an? )?(?:usage |subscription |rate |weekly |session )limit|"
+                     r"hit your limit|"
+                     r"out of (?:extra )?usage|too many requests)\b", message, re.I):
+        return AgentError("agent_exit", f"{label} failed: {diagnostic}")
+    retry_at = None
+    metadata = {**envelope, **error}
+    reset = metadata.get("resets_at") or metadata.get("reset_at") or metadata.get("retry_at")
+    delay = metadata.get("retry_after_seconds", metadata.get("retry_after"))
+    if reset is None:
+        match = re.search(r"\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", message)
+        reset = match.group() if match else None
+    if delay is None:
+        match = re.search(r"(?:retry[- ]after[: ]+|try again in )(\d+)\s*(?:seconds?|s\b)", message, re.I)
+        delay = match[1] if match else None
+    try:
+        if reset is not None:
+            when = (datetime.fromtimestamp(float(reset), timezone.utc) if str(reset).replace(".", "", 1).isdigit()
+                    else datetime.fromisoformat(str(reset)))
+            if when.tzinfo:
+                retry_at = when.astimezone(timezone.utc).isoformat()
+        elif delay is not None and float(delay) >= 0:
+            retry_at = (datetime.now(timezone.utc) + timedelta(seconds=float(delay))).isoformat()
+    except (ValueError, OverflowError, OSError):
+        pass
+    return AgentError("usage_limit", f"{label} usage limit: {diagnostic}", status="needs_input", retry_at=retry_at)
+
+
 def run_process(root, command, prompt, directory, timeout, label):
     output, errors = "", ""
     process = None
@@ -138,7 +214,7 @@ def run_process(root, command, prompt, directory, timeout, label):
                 errors = "Agent output pipes did not close after termination."
             raise AgentError("agent_timeout", f"{label} exceeded {timeout} seconds; process tree termination attempted.") from error
         if process.returncode != 0:
-            raise AgentError("agent_exit", f"{label} exited with {process.returncode}: {errors[-4000:]} {output[-4000:]}")
+            raise provider_failure(f"{label} (exit {process.returncode})", output, errors)
         return output
     except OSError as error:
         raise AgentError("agent_launch", str(error)) from error
@@ -155,7 +231,7 @@ def invoke_codex(root, context, directory, timeout):
     executable = shutil.which("codex")
     if executable is None:
         raise AgentError("agent_missing", "Codex CLI is not on PATH. Install it and run 'codex login'.")
-    instructions, schema, validate = phase_contract(context["phase"], "codex")
+    instructions, schema, validate = phase_contract(context["phase"], "codex", context)
     sandbox = "workspace-write" if context["phase"] in WRITE_PHASES else "read-only"
     prompt = instructions + "\nContext:\n" + json.dumps(context, ensure_ascii=False, indent=2)
     (directory / "prompt.txt").write_text(prompt, encoding="utf-8")
@@ -397,11 +473,13 @@ def latest_attempts(root, exclude=None):
 
 
 def last_review(record):
-    if record and "pending_review" in record:
-        return record["pending_review"]
     reviews = [p["response"] for p in (record or {}).get("phases", [])
                if p.get("phase") == "review" and p.get("status") == "completed"]
-    return reviews[-1] if reviews else None
+    review = (record or {}).get("pending_review") or (reviews[-1] if reviews else None)
+    if review and any("id" not in f for f in review["findings"]):
+        # Old records stay intact. Give their open findings stable IDs for the next response.
+        review = {**review, "findings": [{"id": f"legacy-{i}", **f} for i, f in enumerate(review["findings"], 1)]}
+    return review
 
 
 @interrupt_on_term
@@ -419,6 +497,8 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
     require(workflow in ("codex", "claude-codex", "codex-claude"), "Unknown agent workflow")
     with_review = workflow != "codex"
     design, review = None, last_review(previous)
+    seen_findings = set()
+    resolutions = []
     started = datetime.now(timezone.utc)
     session_id = started.strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
     directory = root / ".harness" / "agent-runs" / session_id
@@ -428,7 +508,8 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
               "project_root": str(root), "record": (directory / "run.json").relative_to(root).as_posix(),
               "started_at": started.isoformat(), "status": "running", "requirement": requirement,
               "workflow": workflow, "review_status": "unverified" if with_review else "not_requested",
-              "attempts": 0, "max_attempts": max_attempts, "project_status": "unverified", "phases": []}
+              "attempts": 0, "max_attempts": max_attempts, "timeout_seconds": timeout_seconds,
+              "project_status": "unverified", "phases": []}
 
     def save():
         write_json(directory / "run.json", report)
@@ -473,7 +554,8 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
             raw, changed = guarded_invoke(root, root, invoke, context, call_directory, timeout_seconds,
                                           manifest["agent"]["test_paths"] if phase == "tests" else code_paths,
                                           add_only=phase == "tests", ignore=lambda name: is_output(manifest, name), event=event)
-            response = validate_response(raw)
+            _, _, validate = phase_contract(phase, chosen["provider"], context)
+            response = validate(raw)
         except AgentError as error:
             event.update(status="error", reason=error.reason, message=str(error), **error.details)
             if error.reason in ("scope_changed", "contract_changed", "evidence_changed"):
@@ -500,6 +582,7 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
                        for r in feedback["results"]]},
                    "verification_record": f".harness/runs/{feedback['run_id']}.json"}
         if phase == "review":
+            context.update(resolutions=resolutions, used_finding_ids=sorted(seen_findings))
             context["changed_files"], context["diff_path"] = write_diff(root, manifest, original, call_directory)
             if final is not None:
                 context["diff_since"] = previous["record"]
@@ -538,6 +621,7 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
             if forbidden:
                 raise AgentError("review_scope", "Review requests changes outside code_paths.", status="needs_input",
                                  question="How should the contract or protected files change?", changed_files=forbidden)
+            track_findings(response["findings"], seen_findings)
         return response
 
     save()
@@ -589,6 +673,8 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
                 return finish("failed", "review_rejected")
             if previous is None:
                 review = last_review(latest_attempts(root, exclude=directory).get(requirement))
+            if review and review["verdict"] == "changes_requested":
+                seen_findings.update(f["id"] for f in review["findings"])
             design = call_reviewer("design", 0, baseline)
             if target_passed and not (review and review["verdict"] == "changes_requested"):
                 review = call_reviewer("review", 0, baseline)
@@ -610,7 +696,8 @@ def run_agent(root, manifest, requirement=None, max_attempts=3, timeout_seconds=
         regressions = []
         for attempt in range(1, max_attempts + 1):
             report["attempts"] = attempt
-            _, changed = call_agent("implement", attempt, feedback, regressions)
+            implementation, changed = call_agent("implement", attempt, feedback, regressions)
+            resolutions = implementation.get("resolutions", [])
             feedback = verify("verify")
             state = current_state(manifest, feedback)
             report["project_status"] = state["status"]

@@ -8,6 +8,8 @@ from .agent import run_agent
 from .auto import run_auto
 from .spec import run_init
 from .doctor import run_doctor
+from .resume import run_resume
+from .wiki import run_wiki
 from .startup import add_startup_options, startup_options
 
 
@@ -40,6 +42,14 @@ def main():
     auto.add_argument("--max-attempts", type=int, default=3, help="maximum implementation attempts and QA rollbacks")
     auto.add_argument("--timeout-seconds", type=int, default=300, help="timeout for each AI invocation")
     auto.add_argument("--environment", type=Path, help="with --brief: JSON file with workflow, models, setup commands and network")
+    auto.add_argument("--jobs", type=int, default=1, help="maximum independent domain worktrees per batch")
+    auto.add_argument("--wiki", action="store_true", help="publish the reviewed wiki after final QA")
+    wiki = commands.add_parser("wiki", help="write the wiki from current QA-verified evidence")
+    wiki.add_argument("--timeout-seconds", type=int, default=300)
+    resume = commands.add_parser("resume", help="continue a stopped run with a confirmed brief answer")
+    resume.add_argument("--wait", action="store_true", help="wait for a provider's reported quota reset before resuming")
+    resume.add_argument("--answer", help="verbatim text to incorporate into the brief")
+    resume.add_argument("--after", help="insert the answer after this unique complete line")
     for subcommand in (initializer, auto):
         add_startup_options(subcommand)
     try:
@@ -51,7 +61,12 @@ def main():
         elif args.command == "init":
             result = run_init(root, args.brief, args.timeout_seconds, args.environment, **options)
         elif args.command == "auto":
-            result = run_auto(root, args.brief, args.max_attempts, args.timeout_seconds, args.environment, **options)
+            result = run_auto(root, args.brief, args.max_attempts, args.timeout_seconds, args.environment,
+                              wiki=args.wiki, jobs=args.jobs, **options)
+        elif args.command == "wiki":
+            result = run_wiki(root, args.timeout_seconds)
+        elif args.command == "resume":
+            result = run_resume(root, args.answer, args.after, args.wait)
         else:
             manifest = load_manifest(root)
             current = fingerprint(root, manifest)

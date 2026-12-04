@@ -155,7 +155,7 @@ needs_input은 brief가 열어 둔 업무 결정이고 outcome도 needs_input이
 
 하네스가 초안 계약을 만들고 검사한 뒤 Codex가 read-only sandbox에서 brief 기준으로 명세를
 검수한다. 응답은 verdict(approved/changes_requested/needs_input)/summary/question/
-findings(target/issue/change)/coverage다. 검수자는 초안을 읽기 전에 brief에서 조건별 규칙과 기대
+findings(id/target/issue/change)/coverage다. 검수자는 초안을 읽기 전에 brief에서 조건별 규칙과 기대
 결과를 먼저 뽑는다. 그다음 각 규칙을 REQ → 결정·상태를 소유한 DOM → 협력 DOM과 공개 API에
 대조하고(depends_on은 개발 순서일 뿐 소유권 근거가 아니다), 조건별 기대 결과 각각을 SCN의
 Then에 대조한다. 설계에만 있고 해당 행동의 Then에 없는 결과는 누락이다. 같은 의미의 다른
@@ -273,12 +273,12 @@ python -m harness [--root PROJECT] agent [--requirement ID]
 먼저 관측된 Red를 요구한다. 새 요구사항을 만들거나 기존 테스트를 완화하지 않는다.
 설계 단계는 continue/needs_input, summary, question, steps, test_strategy를 반환한다.
 검토 단계는 verdict(approved/changes_requested/needs_input), summary, question,
-findings(path/issue/change)를 반환한다. 승인은 빈 findings, 수정 요청은 하나 이상의
+findings(id/path/issue/change)를 반환한다. 승인은 빈 findings, 수정 요청은 하나 이상의
 구체적 finding이 필수다. 명세·테스트·허용 코드 경로 밖의 변경 요청은 needs_input이다.
 
 자동 실행 한 번은 요구사항 하나만 처리한다. 기존에 실패한 다른 요구사항이 남아 있어도
 선택한 요구사항은 완료할 수 있으며, 응답의 `project_status`로 전체 상태를 구분한다.
-실행기에 재시작 시 세션을 이어가는 기능은 없다. 다시 실행하면 현재 파일에서 재검증한다.
+`resume`은 최신 질문 또는 사용량 한도 기록에서 원래 명령과 설정으로 재진입하고 현재 파일을 재검증한다.
 
 ## AI 실행기의 중단과 증거
 
@@ -364,7 +364,7 @@ auto의 QA 실행 전후 비교에서도 제외한다. 명세 지침은 파일�
 ## 자동 실행 계약
 
 ```text
-python -m harness --root PROJECT auto [--brief FILE] [--max-attempts 3] [--timeout-seconds 300]
+python -m harness --root PROJECT auto [--brief FILE] [--max-attempts 3] [--timeout-seconds 300] [--jobs 1] [--wiki]
 ```
 
 `--brief`가 있으면 빈 프로젝트에 init을 실행하고, 없으면 init으로 만든 프로젝트(ready 기록,
@@ -458,6 +458,22 @@ QA 모듈부터 다시 판정한다. 입력이 같고 모든 최신 승인이 �
 qa_verified로 끝난다. qa_error 횟수는 실행마다 새로 센다. 작업 폴더 제한은 입력 파일을
 고르는 방식이며 OS 격리가 아니다.
 
+## 인터뷰, 검토 지적과 재개
+
+Master는 사용자가 정한 조건별 결과, 경계값, 오류, 전제와 제외 범위를 brief 본문에 원문으로 넣고 최종 확인을 받는다. `resume --answer TEXT [--after LINE]`은 보류된 질문에 승인한 문구를 삽입하고 같은 명령을 재실행한다. 답변과 전후 해시는 중단 기록 옆 `answer.json`에 남긴다. 초기화가 끝난 프로젝트에서는 추적되는 BRIEF.md에 답을 기록하므로 이전 지문은 stale이 된다.
+
+검토 지적은 검토 범위 안에서 고유한 `id`를 갖는다. 검토자가 미해결 지적의 ID를 재사용하면 두 번째 지적에서 `needs_input(repeated_finding)`과 `repeated_ids`를 반환한다. 명세는 검수 라운드별로, 단언은 검사별로 비교한다. 구현 재작업은 열린 지적마다 `resolutions`에 `id`와 처리 내용 `action`을 한 번씩 반환하고, 검토자는 이를 실제 diff와 대조한다. ID가 없는 종전 기록은 다시 읽을 때 열린 지적에 임시 ID를 부여한다.
+
+공급자 사용량 한도는 `needs_input(usage_limit)`이며 공급자가 제시한 해제 시각은 UTC `retry_at`으로 기록한다. `resume`은 알려진 해제 시각 전에는 모델을 호출하지 않는다. `resume --wait`은 그 시각까지 기다린다. 한도 중단 후 초기화는 컨텍스트와 초안이 일치하는 완료 단계의 응답과 출력 파일을 복원하고 Red를 다시 확인한다. 초기화 이후에는 현재 검사·미해결 검토·QA 증거로 이어간다.
+
+## 병렬 개발, 브라우저 QA와 발행
+
+`auto --jobs N`은 `depends_on`이 충족된 서로 다른 도메인을 최대 N개씩 묶는다. 각 Git worktree는 현재 추적 파일을 복사한 임시 저장소에서 시작한다. 병렬 배치의 변경을 합친 뒤 대상 검사와 직전까지 통과한 검사들을 실행한다. 경로 충돌, 회귀, 원본 변경은 통합을 중단한다. 각 worktree의 기록과 통합 결과는 auto 실행 폴더에 남긴다. 최종 승인은 프로젝트의 공통 지문 F에 대해 수행한다.
+
+`browser_qa.start`는 로컬 앱 기동 인자 배열이다. `{python}`, `{port}`와 환경변수 `PORT`를 제공한다. `path`는 준비 확인 및 시작 URL 경로, `requirements`는 UI로 검증할 요구사항이다. 독립 QA가 작성한 브라우저 모듈은 `browser: true`인 unittest 검사로 등록된다. 각 테스트가 Playwright로 독립 브라우저 컨텍스트를 열었는지 확인하고, QA와 이후 전체 검사에서 같은 방식으로 실행한다.
+
+`wiki` 또는 `auto --wiki`는 F의 전체 검사와 최신 요구사항별 승인을 확인하고 결정 기록과 결함 회고를 작성·검토한다. 본문에 쓰인 REQ·SCN·CHK는 F에서 통과한 ID여야 한다. 등록·폐기된 QA와 구현 변경은 실행 기록과 승인 시점의 사본으로 추적한다. 코드 작성 역할이 문서를 작성하고 설계 역할이 읽기 전용으로 검토한다. 통과 후 지문을 다시 확인하고 입력 밖의 `docs/wiki/README.md`에 발행한다. `.harness/wiki-runs/`가 그 근거를 보존한다.
+
 ## 검증 기준과 다음 단계
 
 CLI를 외부 프로세스로 호출하는 인수 테스트로 정상·누락·실패·시간 초과·부분 실행·
@@ -477,5 +493,4 @@ Codex와 Claude 어댑터는 인자·표준 입력·구조화된 응답·오류 
 최종 검토 거절과 중단 후 재개, `depends_on`과 runner가 없는 재고 예제 계약의 unverified → passed
 → stale 흐름을 확인한다. 모델을 호출하지 않으므로 일반 테스트 실행에 포함한다.
 
-기존 프로젝트의 명세 병합, 다른 언어의 초기 템플릿, 세션 재개, 변경 파일별 영향 분석,
-문서화(wiki) 단계는 v0.5 범위에 포함하지 않는다.
+후속 후보로 기존 프로젝트의 명세 병합, 다른 언어의 초기 템플릿과 변경 파일별 영향 분석이 있다.

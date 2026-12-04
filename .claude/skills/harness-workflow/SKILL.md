@@ -18,11 +18,15 @@ Read the relevant command section in [README.md](../../../README.md) when needed
 
 ## New project
 
-Write a UTF-8 brief from the user's stated requirements. Include concrete input/output examples,
-error behavior or caller preconditions, and exclusions when known. Keep original language and
-intent. Do not require a particular heading format or invent business rules to fill gaps.
-Ask a focused question when an unresolved decision changes observable behavior. For example,
-an ASCII output separator does not determine how non-ASCII input whitespace should behave.
+As Master, interview the user before starting either `init` or `auto --brief`.
+Read the request for each condition's expected result, boundary values, errors, caller
+preconditions and exclusions. Ask about unresolved choices that change an observable result.
+For example, if an empty order is possible, ask what the caller should observe.
+
+Write the user's requirements and answers verbatim in the relevant paragraphs of the UTF-8
+brief. For a selected option, show the exact selected wording. Keep unanswered business rules
+open. Show the complete brief and wait for the user's confirmation before invoking the CLI.
+A user supplying an already approved complete brief can proceed directly.
 
 The target must be empty or contain only the original brief and `.harness` history. Do not
 put this skill or other setup files inside a new target before `init`.
@@ -58,6 +62,8 @@ based on the brief. To keep one human checkpoint, run `init`, let the user confi
 run `auto` without `--brief`. After a stop, rerun `auto` without `--brief`; it re-verifies the
 current files and continues. Never edit QA modules, discarded tests or judgments to get a pass.
 
+Use `auto --jobs N` for requested parallel development across independent domains. For a browser UI, apply the user's `browser_qa` settings and project Playwright environment. For requested documentation, run `auto --wiki` or `wiki` after a current QA verification.
+
 If the program needs third-party packages, agree on them with the user and write an environment
 file with pinned versions, then pass it with `--environment`:
 
@@ -85,24 +91,37 @@ or log in on the user's behalf merely because doctor reports a problem.
 For Claude design and review the manifest uses `agent.workflow = "claude-codex"`. Respect
 `code_paths`, `test_paths` and the contract. When the contract defines `domains`, the
 selected requirement's domain `code_paths` bound implementation and review. Do not edit tests, evidence or commands to obtain
-a pass. Do not start simultaneous runs in the same project. Harness has no resume operation;
-a new invocation starts with fresh verification of the current files.
+a pass. Run one coordinator per project.
+
+## A question during a run
+
+For an `agent_question`, `qa_question`, `review_scope` or `repeated_finding`, show the question and relevant brief paragraph.
+Confirm the exact answer and its placement, then run
+`python -B -m harness --root PROJECT resume --answer "USER WORDS" --after "EXISTING LINE"`.
+Omit `--after` to add a paragraph at the end. Pass multiline text as one argument. This updates
+the brief and re-enters the stopped command with its settings. The new run verifies the changed
+inputs. If the answer changes the published contract, reconcile the affected SPEC.md, scenarios
+and checks with the user before continuing.
 
 ## Read results and choose the next action
 
 | Result or reason | Response |
 | --- | --- |
 | `passed` | Report the selected requirement, `project_status`, `review_status` and record path. A target pass can coexist with pre-existing unrelated failures. |
-| `agent_question` | Present the question with the specific conflicting requirement; apply the user's answer to the brief/contract only within their authorized scope. |
+| `agent_question` | Follow **A question during a run**. |
 | `red_not_observed`, `scaffold_not_red` | Compare expected, declared and observed Red IDs, `check_diagnostics` and `verification_record`. `scaffold_not_red` comes after init already returned each non-Red check to its test writer twice. Do not manufacture failing tests. |
 | `scope_changed`, `contract_changed` | Show `changed_files`; review the actual diff. Do not silently restore source or weaken the allowed scope. |
 | `evidence_changed` | Stop trusting history. Inspect `integrity_record`, changed evidence and preserved incident logs. Repair or quarantine affected records before removing the marker and rerunning checks. Never delete the marker just to continue. |
 | `interrupted` | Inspect changes and saved phase status before a fresh run. No automatic rollback or session resume is implied. |
 | `invalid_response` | One format-only repair has already been attempted. Inspect original logs and `repair/`; do not blindly repeat implementation. In init it also means a spec-review `coverage` quote or a `derived_from_brief` decision basis is not in the brief, or coverage names an unknown SCN. |
 | `agent_exit`, `agent_timeout`, `verification_setup` | Read phase logs or the verification record, then use doctor for local setup issues. Do not loop on authentication, usage limits or timeouts. |
+| `repeated_finding` | Show the repeated IDs, findings and implementation actions. Confirm a clarification with the user if the expected behavior is open. |
+| `usage_limit` | Use `resume --wait` for a known reset, or `resume` after the user or provider confirms quota is available. |
+| `browser_setup` | Show the local app or Playwright launch error. |
+| `parallel_conflict`, `parallel_regression` | Inspect the batch's lane records and integration checks before rerunning. |
 | `no_progress`, `attempt_limit`, `review_rejected` | Explain remaining failed checks or actionable review findings; do not keep extending the attempt limit without addressing the cause. |
 | `spec_rejected` | Show the last spec review findings and clarify the brief with the user before a new init. |
-| `qa_question` | Present the judge's question with the related brief text; after the user clarifies BRIEF.md, rerun `auto`. |
+| `qa_question` | Follow **A question during a run** with the judge's question. |
 | `qa_rejected` | Show the discarded QA modules and the quoted brief sentences; QA and the brief disagreed twice, so ask the user. |
 | `qa_rollback_limit`, `final_verification` | Explain the remaining QA failures and judgments; do not raise `--max-attempts` without addressing the cause. |
 | `inputs_changed` | Show `changed_files` and find what changed files during the run before rerunning. |

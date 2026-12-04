@@ -17,6 +17,9 @@ ASSIGNMENT = {phase: (role, tier) for role, items in enumerate(ROLE_ITEMS)
               for _, tier, phases in items for phase in phases}
 
 
+ASSIGNMENT.update(wiki_author=(1, "other"), wiki_review=(0, "upper"))
+
+
 def selection(settings, phase):
     role, tier = ASSIGNMENT[phase]
     swapped = settings.get("workflow") == "codex-claude"
@@ -53,9 +56,14 @@ def observed_settings(provider, directory):
     return observed
 
 
-def phase_contract(phase, provider):
+def phase_contract(phase, provider, context=None):
     if phase in WRITE_PHASES:
         from . import agent
+        review = (context or {}).get("review") or {}
+        if phase == "implement" and review.get("verdict") == "changes_requested":
+            prompt = agent.INSTRUCTIONS + ("Report each open finding ID exactly once in resolutions. "
+                                           "Describe what changed or why it remains unresolved.")
+            return prompt, agent.REWORK_SCHEMA, lambda v: agent.validate_rework(v, review["findings"])
         prompt = agent.SCAFFOLD_INSTRUCTIONS if phase == "scaffold" else agent.INSTRUCTIONS
         return prompt, agent.RESPONSE_SCHEMA, agent.validate_response
     if phase == "spec_review":
@@ -72,6 +80,9 @@ def phase_contract(phase, provider):
         return prompt, schema, spec.validate_spec
     if phase in ("acceptance_author", "assertion_review", "acceptance_review"):
         from .acceptance import PHASES
+        return PHASES[phase]
+    if phase in ("wiki_author", "wiki_review"):
+        from .wiki import PHASES
         return PHASES[phase]
     if phase in ("qa", "qa_judge"):
         from .auto import PHASES

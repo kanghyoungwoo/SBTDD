@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import stat
+from tempfile import NamedTemporaryFile
 
 
 INTEGRITY_MARKER = 'integrity-violation.json'
@@ -19,6 +20,19 @@ def plain_path(path):
     for item in [*reversed(path.parents), path]:
         if (item.exists() or item.is_symlink()) and is_link(item):
             raise OSError(f'Refusing to write through a symlink or reparse point: {item}')
+
+
+def replace_bytes(path, content):
+    plain_path(path)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        temporary.write_bytes(content)
+        if path.is_file():
+            temporary.chmod(stat.S_IMODE(path.stat().st_mode))
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def tree_snapshot(root, excluded=()):

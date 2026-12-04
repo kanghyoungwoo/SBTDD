@@ -57,7 +57,7 @@ GIVEN_ONLY = ("import unittest\nfrom src.value.app import value\n"
 
 
 def assertion_review(context):
-    return {"rows": [{"result": context["scenario"]["then"], "line": 1, "finding": ""}]}
+    return {"rows": [{"id": "", "result": context["scenario"]["then"], "line": 1, "finding": ""}]}
 
 
 VALUE_BRIEF = "값 2를 반환하는 함수를 만들어 주세요."
@@ -71,7 +71,7 @@ def coverage(context):
 
 def spec_review(verdict="approved", question="", context=None):
     return {"verdict": verdict, "summary": "Specification review", "question": question,
-            "findings": ([{"target": "REQ-VALUE", "issue": "Missing boundary", "change": "Add a scenario"}]
+            "findings": ([{"id": "S-1", "target": "REQ-VALUE", "issue": "Missing boundary", "change": "Add a scenario"}]
                          if verdict == "changes_requested" else []),
             "coverage": coverage(context or {"brief": VALUE_BRIEF, "spec": specification()})}
 
@@ -120,10 +120,10 @@ def order_specification(revised=True):
 
 
 ORDER_FINDINGS = [
-    {"target": "REQ-STOCK-RESERVE", "issue": "brief는 예약 가능 여부 판단과 가용 재고 관리를 재고 도메인에 주었는데 "
+    {"id": "S-1", "target": "REQ-STOCK-RESERVE", "issue": "brief는 예약 가능 여부 판단과 가용 재고 관리를 재고 도메인에 주었는데 "
                                           "초안은 주문 도메인이 재고를 직접 차감하고 판단한다",
      "change": "REQ-STOCK-RESERVE를 재고 도메인에 두고 주문은 재고의 공개 예약 API를 호출하게 한다"},
-    {"target": "SCN-REJECT", "issue": "거절만 확인하고 brief가 요구한 주문 미확정과 가용 재고 2개 유지를 누락했다",
+    {"id": "S-2", "target": "SCN-REJECT", "issue": "거절만 확인하고 brief가 요구한 주문 미확정과 가용 재고 2개 유지를 누락했다",
      "change": "같은 거절 경로의 Then에 주문 미확정과 가용 재고 2개 유지를 명시한다"}]
 
 STOCK_API = ("class Stock:\n    def __init__(self, available):\n        self.available = available\n\n"
@@ -250,7 +250,7 @@ class InitTests(unittest.TestCase):
         self.assertFalse((self.root / "harness.json").exists())
 
     def test_missing_assertion_returns_to_codex_before_red(self):
-        missing = {"result": "Returns 2", "line": 0, "finding": "Assert the returned value"}
+        missing = {"id": "A-1", "result": "Returns 2", "line": 0, "finding": "Assert the returned value"}
 
         def build(root, context, *args):
             response = scaffold(root, context, *args)
@@ -262,7 +262,7 @@ class InitTests(unittest.TestCase):
 
         def inspect(context):
             if "assertEqual" in context["source"]:
-                return {"rows": [{"result": "Returns 2", "line": 5, "finding": ""}]}
+                return {"rows": [{"id": "", "result": "Returns 2", "line": 5, "finding": ""}]}
             return {"rows": [missing]}
 
         result, _, _ = self.run_with(codex=build, mapping=inspect)
@@ -273,7 +273,7 @@ class InitTests(unittest.TestCase):
     def test_acceptance_review_findings_return_to_the_author(self):
         spec = specification()
         spec["requirements"][0]["route"] = "3"
-        missing = {"result": "Returns 2", "line": 0, "finding": "Assert the returned value"}
+        missing = {"id": "A-1", "result": "Returns 2", "line": 0, "finding": "Assert the returned value"}
         unasserted = ("import unittest\nfrom src.value.app import value\n"
                       "class ValueTests(unittest.TestCase):\n    def test_value(self):\n        value()\n")
         requests = []
@@ -286,7 +286,7 @@ class InitTests(unittest.TestCase):
 
         def inspect(context):
             if "assertEqual" in context["source"]:
-                return {"rows": [{"result": "Returns 2", "line": 5, "finding": ""}]}
+                return {"rows": [{"id": "", "result": "Returns 2", "line": 5, "finding": ""}]}
             return {"rows": [missing]}
 
         def stubs(root, context, *args):
@@ -365,8 +365,8 @@ class InitTests(unittest.TestCase):
 
     def test_repeated_missing_assertions_stop_before_red(self):
         result, _, _ = self.run_with(mapping=lambda _: {"rows": [
-            {"result": "Returns 2", "line": 0, "finding": "Missing result assertion"}]})
-        self.assertEqual(result["reason"], "assertions_rejected")
+            {"id": "A-1", "result": "Returns 2", "line": 0, "finding": "Missing result assertion"}]})
+        self.assertEqual((result["reason"], result["repeated_ids"]), ("repeated_finding", ["A-1"]))
         self.assertNotIn("red", [p["phase"] for p in result["phases"]])
         self.assertFalse((self.root / "harness.json").exists())
 
@@ -385,6 +385,22 @@ class InitTests(unittest.TestCase):
             result = run_agent(self.root, load_manifest(self.root))
         self.assertEqual(result["status"], "passed")
         self.assertEqual(result["review_status"], "approved")
+
+    def test_resume_inserts_the_confirmed_words_and_preserves_the_source(self):
+        from harness.resume import run_resume
+        stopped, _, _ = self.run_with(claude=lambda *args: specification("needs_input", "At zero?"))
+        self.assertEqual(stopped["reason"], "agent_question")
+        before = self.brief.read_bytes()
+        anchor = before.decode("utf-8").splitlines()[0]
+        words = "0일 때는 그대로 둔다.\n공백도  그대로 둔다."
+        with patch("harness.spec.invoke_claude", side_effect=lambda root, context, *args:
+                   assertion_review(context) if context["phase"] == "assertion_review" else specification()), \
+                patch("harness.spec.invoke_codex", side_effect=lambda root, context, *args:
+                      spec_review(context=context) if context["phase"] == "spec_review" else scaffold(root, context, *args)):
+            resumed = run_resume(self.root, words, after=anchor)
+        self.assertEqual(resumed["status"], "ready", resumed)
+        self.assertIn(anchor + "\n" + words, (self.root / "BRIEF.md").read_text(encoding="utf-8"))
+        self.assertEqual(self.brief.read_bytes(), before)
 
     def test_spec_question_does_not_publish_project(self):
         result, _, codex = self.run_with(claude=lambda *args: specification("needs_input", "Which value is required?"))
@@ -721,13 +737,36 @@ class InitTests(unittest.TestCase):
         validate_spec_review(dict(spec_review("changes_requested"), coverage=[dict(VALUE_RESULT, scenario="")]))
 
     def test_spec_review_rejection_limit_stops_before_scaffold(self):
-        result, claude, codex = self.run_with(reviewer=lambda *args: spec_review("changes_requested"))
+        def different_finding(root, context, *args):
+            review = spec_review("changes_requested")
+            review["findings"][0]["id"] = f"S-{context['attempt']}"
+            return review
+        result, claude, codex = self.run_with(reviewer=different_finding)
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["reason"], "spec_rejected")
         self.assertTrue(result["findings"])
         self.assertEqual(claude.call_count, 3)
         self.assertNotIn("scaffold", [call.args[1]["phase"] for call in codex.call_args_list])
         self.assertFalse((self.root / "harness.json").exists())
+
+    def test_quota_resume_restores_scaffold_and_runs_only_the_unfinished_review(self):
+        from harness.resume import run_resume
+        def limited(_):
+            raise AgentError("usage_limit", "quota", status="needs_input", retry_at=None)
+        result, _, _ = self.run_with(mapping=limited)
+        self.assertEqual(result["reason"], "usage_limit")
+        with patch("harness.spec.invoke_claude", side_effect=lambda root, context, *args: assertion_review(context)) as reviewer, \
+                patch("harness.spec.invoke_codex", side_effect=AssertionError("completed phase repeated")):
+            result = run_resume(self.root)
+        self.assertEqual(result["status"], "ready", result)
+        self.assertEqual(reviewer.call_count, 1)
+        self.assertEqual([p["phase"] for p in result["phases"] if p.get("reused_from")],
+                         ["spec", "spec-review-1", "scaffold"])
+
+    def test_same_spec_finding_stops_before_a_third_draft(self):
+        result, designer, _ = self.run_with(reviewer=lambda *args: spec_review("changes_requested"))
+        self.assertEqual((result["reason"], result["repeated_ids"]), ("repeated_finding", ["S-1"]))
+        self.assertEqual(designer.call_count, 2)
 
     def test_spec_review_question_stops_before_scaffold(self):
         result, _, codex = self.run_with(reviewer=lambda *args: spec_review("needs_input", "Which value is required?"))

@@ -15,7 +15,7 @@ def design(outcome="continue", question=""):
 
 def review(verdict="approved", question="", path="logic.py"):
     return {"verdict": verdict, "summary": "Review result", "question": question,
-            "findings": ([{"path": path, "issue": "Implementation needs clarification",
+            "findings": ([{"id": "F-1", "path": path, "issue": "Implementation needs clarification",
                            "change": "Explain the constant in a comment"}]
                          if verdict == "changes_requested" else [])}
 
@@ -63,7 +63,7 @@ class RoleWorkflowTests(unittest.TestCase):
             if context["phase"] == "implement" and context["attempt"] == 2:
                 self.assertEqual(context["review"]["verdict"], "changes_requested")
                 (root / "logic.py").write_text("VALUE = 2  # specified value\n", encoding="utf-8")
-                return test_agent.response()
+                return dict(test_agent.response(), resolutions=[{"id": "F-1", "action": "Documented the constant"}])
             return self.fix(root, context, directory, timeout)
         def assess(root, context, directory, timeout):
             if context["phase"] == "design":
@@ -73,8 +73,35 @@ class RoleWorkflowTests(unittest.TestCase):
         self.assertEqual(result["status"], "passed")
         self.assertEqual(result["attempts"], 2)
         reviews = [c.args[1] for c in claude.call_args_list if c.args[1]["phase"] == "review"]
+        self.assertEqual(reviews[1]["resolutions"], [{"id": "F-1", "action": "Documented the constant"}])
         self.assertNotEqual(reviews[0]["verification"]["run_id"], reviews[1]["verification"]["run_id"])
         self.assertNotEqual(reviews[0]["verification"]["fingerprint"], reviews[1]["verification"]["fingerprint"])
+
+    def test_reworded_finding_stops_even_after_a_code_change(self):
+        def implement(root, context, *args):
+            value = self.fix(root, context, *args)
+            if context["attempt"] == 2:
+                (root / "logic.py").write_text("VALUE = 2  # revisited\n", encoding="utf-8")
+            return value
+
+        def assess(root, context, *args):
+            if context["phase"] == "design":
+                return design()
+            answer = review("changes_requested")
+            answer["findings"][0]["issue"] += str(context["attempt"])
+            return answer
+
+        result, _, _ = self.run_with(codex=implement, claude=assess, max_attempts=5)
+        self.assertEqual((result["reason"], result["repeated_ids"], result["attempts"]),
+                         ("repeated_finding", ["F-1"], 2))
+
+    def test_rework_must_report_each_open_id_exactly_once(self):
+        from harness.agent import validate_rework
+        expected = [{"id": "F-1"}, {"id": "F-2"}]
+        for ids in ([], ["F-1"], ["F-1", "F-1"], ["F-1", "F-3"]):
+            with self.subTest(ids=ids), self.assertRaises(AgentError):
+                validate_rework(dict(test_agent.response(), resolutions=[{"id": i, "action": "Changed it"}
+                                                                        for i in ids]), expected)
 
     def test_tests_alone_cannot_approve_rejected_code(self):
         result, _, _ = self.run_with(
@@ -240,8 +267,17 @@ class ClaudeAdapterTests(unittest.TestCase):
     def test_nonzero_exit_preserves_stdout_diagnostic(self):
         with self.assertRaises(AgentError) as error:
             self.invoke({"is_error": True, "result": "Subscription limit reached"}, returncode=1)
-        self.assertEqual(error.exception.reason, "agent_exit")
+        self.assertEqual(error.exception.reason, "usage_limit")
         self.assertIn("Subscription limit", str(error.exception))
+
+    def test_structured_quota_reset_and_unrelated_auth_failure(self):
+        with self.assertRaises(AgentError) as limited:
+            self.invoke({"type": "result", "is_error": True, "error": {
+                "code": "usage_limit_reached", "resets_at": "2030-01-01T00:00:00Z"}})
+        self.assertEqual(limited.exception.details["retry_at"], "2030-01-01T00:00:00+00:00")
+        with self.assertRaises(AgentError) as auth:
+            self.invoke({"is_error": True, "result": "authentication failed"}, returncode=1)
+        self.assertEqual(auth.exception.reason, "agent_exit")
 
     def test_missing_claude_is_actionable(self):
         with patch("harness.claude.shutil.which", return_value=None), self.assertRaises(AgentError) as error:

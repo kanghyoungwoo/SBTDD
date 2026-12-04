@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 from pathlib import Path
+import hashlib
+import json
 import re
 import shutil
 import sys
@@ -7,9 +9,9 @@ import uuid
 
 from .providers import selection
 from .agent import (AgentError, guarded_invoke, invoke_codex, red_details,
-                    validate_response, verification_cli, write_json)
+                    track_findings, validate_response, verification_cli, write_json)
 from .acceptance import validate_author, validate_mapping
-from .guard import check_integrity, plain_path
+from .guard import check_integrity, plain_path, tree_snapshot
 from .processes import interrupt_on_term
 from .claude import invoke_claude
 from .core import (HarnessError, compact, fields, fingerprint, input_files, is_text, load_manifest, prepare_environment,
@@ -121,8 +123,8 @@ SPEC_REVIEW_SCHEMA = {
         "summary": {"type": "string"},
         "question": {"type": "string"},
         "findings": {"type": "array", "items": {
-            "type": "object", "properties": {key: {"type": "string"} for key in ("target", "issue", "change")},
-            "required": ["target", "issue", "change"], "additionalProperties": False,
+            "type": "object", "properties": {key: {"type": "string"} for key in ("id", "target", "issue", "change")},
+            "required": ["id", "target", "issue", "change"], "additionalProperties": False,
         }},
         "coverage": {"type": "array", "items": {
             "type": "object", "properties": {"kind": {"type": "string", "enum": list(COVERAGE_KINDS)},
@@ -171,7 +173,8 @@ that the design states the public API, error behavior and a glossary consistent 
 Equivalent wording and other languages are fine; judge meaning, not phrasing or result counts.
 Approve when there are no actionable problems; do not block on style or speculative enhancements.
 An approved summary briefly names the key rules and results you checked.
-For changes_requested give one finding per problem: target (an ID such as REQ-..., SCN-...,
+For changes_requested assign a unique ID to each problem. Reuse the previous_review ID for each
+unresolved problem and choose a fresh ID for a new one. Each finding includes target (an ID such as REQ-..., SCN-...,
 DOM-..., or 'design'), issue (the brief's basis and what is missing or conflicting, for example
 "SCN-REJECT checks only the rejection; the brief also keeps the order unconfirmed and 2 units in
 stock") and change (the revision needed, for example "state both kept states in that rejection
@@ -239,8 +242,9 @@ def validate_spec_review(value):
         require(isinstance(value["question"], str), "question must be a string")
         require(isinstance(value["findings"], list), "findings must be an array")
         for finding in value["findings"]:
-            fields(finding, {"target", "issue", "change"}, set(), "spec review finding")
+            fields(finding, {"id", "target", "issue", "change"}, set(), "spec review finding")
             require(all(is_text(v) for v in finding.values()), "Empty spec review finding")
+        require(len({f["id"] for f in value["findings"]}) == len(value["findings"]), "Duplicate finding ID")
         require(isinstance(value["coverage"], list), "coverage must be an array")
         for row in value["coverage"]:
             fields(row, {"kind", "quote", "result", "scenario"}, set(), "spec review coverage")
@@ -301,7 +305,7 @@ def make_manifest(spec, settings=None):
                    for i, scenario in enumerate(spec["scenarios"], 1)],
     }
     # Human-written settings go into the contract unchanged, without passing through an AI.
-    for key in ("environment", "outputs"):
+    for key in ("environment", "outputs", "browser_qa"):
         if key in settings:
             manifest[key] = settings[key]
     if "models" in settings:
@@ -374,7 +378,7 @@ def is_stub_red(root, result, sources):
 
 
 @interrupt_on_term
-def run_init(root, brief_path, timeout_seconds=300, environment_path=None, *, settings=None):
+def run_init(root, brief_path, timeout_seconds=300, environment_path=None, *, settings=None, resume_from=None):
     require(type(timeout_seconds) is int and timeout_seconds > 0, "timeout-seconds must be a positive integer")
     if settings is None:
         settings = read_settings_file(environment_path) if environment_path else {}
@@ -409,7 +413,8 @@ def run_init(root, brief_path, timeout_seconds=300, environment_path=None, *, se
     report = {"schema_version": 1, "command": "init", "session_id": session_id,
               "project_root": str(root), "record": (directory / "run.json").relative_to(root).as_posix(),
               "draft": draft.relative_to(root).as_posix(), "brief_source": str(brief_path),
-              "started_at": started.isoformat(), "status": "running", "phases": []}
+              "started_at": started.isoformat(), "status": "running", "phases": [],
+              "settings": settings, "timeout_seconds": timeout_seconds}
 
     def save():
         write_json(directory / "run.json", report)
@@ -421,6 +426,13 @@ def run_init(root, brief_path, timeout_seconds=300, environment_path=None, *, se
         save()
         return report
 
+    checkpoints = {}
+    if resume_from is not None:
+        prior = json.loads(resume_from.read_text(encoding="utf-8"))
+        require(resume_from.parent.parent == directory.parent and prior.get("reason") == "usage_limit",
+                "Only a quota-stopped init from this project can supply checkpoints.")
+        checkpoints = {p["phase"]: p for p in prior["phases"] if p.get("status") == "completed" and p.get("replay_key")}
+
     def call(name, context, validate, allowed=(), add_only=False):
         folder = directory / name
         folder.mkdir()
@@ -431,10 +443,48 @@ def run_init(root, brief_path, timeout_seconds=300, environment_path=None, *, se
         report["phases"].append(event)
         save()
         try:
-            raw, changed = guarded_invoke(draft, root, invoke, context, folder, timeout_seconds,
-                                          allowed=allowed, add_only=add_only, event=event)
+            before = tree_snapshot(draft, excluded=[draft / ".harness", draft / ".venv"])
+            key = hashlib.sha256(json.dumps([context, before, allowed, add_only], sort_keys=True).encode()).hexdigest()
+            previous = checkpoints.get(name, {})
+            if previous.get("replay_key") == key:
+                raw = previous["response"]
+                changed = previous["changed_files"]
+                for relative in changed:
+                    path = Path(relative)
+                    require(not path.is_absolute() and not path.drive and ".." not in path.parts
+                            and any(path.is_relative_to(p) for p in allowed)
+                            and (not add_only or relative not in before), "Invalid checkpoint path")
+                    saved = resume_from.parent / name / "checkpoint" / path
+                    target = draft / path
+                    plain_path(saved)
+                    plain_path(target)
+                    expected = previous["checkpoint_outputs"][relative]
+                    require((saved.is_dir() and expected == "directory")
+                            or (saved.is_file() and hashlib.sha256(saved.read_bytes()).hexdigest() == expected),
+                            f"Checkpoint content changed: {relative}")
+                    if saved.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(saved, target)
+                event.update(reused_from=prior["record"], observed=previous.get("observed", {}))
+            else:
+                raw, changed = guarded_invoke(draft, root, invoke, context, folder, timeout_seconds,
+                                              allowed=allowed, add_only=add_only, event=event)
             response = validate(raw)
             event["changed_files"] = changed
+            if all((draft / p).exists() for p in changed):
+                outputs = {}
+                for relative in changed:
+                    target = folder / "checkpoint" / relative
+                    if (draft / relative).is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        outputs[relative] = "directory"
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(draft / relative, target)
+                        outputs[relative] = hashlib.sha256(target.read_bytes()).hexdigest()
+                event.update(replay_key=key, checkpoint_outputs=outputs)
         except AgentError as error:
             event.update(status="error", reason=error.reason)
             raise
@@ -475,12 +525,15 @@ def run_init(root, brief_path, timeout_seconds=300, environment_path=None, *, se
         if (sorted(p.name for p in draft.iterdir() if p.name not in (".venv", ".harness")) != ["BRIEF.md"]
                 or (draft / "BRIEF.md").read_bytes() != brief_bytes):
             return finish("needs_input", "scope_changed", message="The specification author must not modify the draft project.")
+        review = None
+        seen_findings = set()
         for attempt in range(1, SPEC_REVIEW_ROUNDS + 1):
             if spec["outcome"] == "needs_input":
                 return finish("needs_input", "agent_question", question=spec["question"], message=spec["summary"])
             manifest = draft_contract(spec)
             review = call(f"spec-review-{attempt}",
-                          {"phase": "spec_review", "attempt": attempt, "brief": brief, "spec": spec, **extra},
+                          {"phase": "spec_review", "attempt": attempt, "brief": brief, "spec": spec,
+                           "previous_review": review, "used_finding_ids": sorted(seen_findings), **extra},
                           lambda value: check_coverage(validate_spec_review(value), brief, spec))
             if review["verdict"] == "approved":
                 # Published with the spec, before the scaffold, so Red fingerprints the traced SPEC.md.
@@ -488,6 +541,7 @@ def run_init(root, brief_path, timeout_seconds=300, environment_path=None, *, se
                 break
             if review["verdict"] == "needs_input":
                 return finish("needs_input", "agent_question", question=review["question"], message=review["summary"])
+            track_findings(review["findings"], seen_findings)
             if attempt == SPEC_REVIEW_ROUNDS:
                 return finish("failed", "spec_rejected", findings=review["findings"],
                               message=f"The specification was not approved after {attempt} review rounds. "
@@ -519,6 +573,8 @@ def run_init(root, brief_path, timeout_seconds=300, environment_path=None, *, se
                         allowed=["src", *(slot["path"] for slot in scaffold_files)], add_only=True)
         if response["outcome"] == "needs_input":
             return finish("needs_input", "agent_question", question=response["question"], message=response["summary"])
+        assertion_history = {}
+
         def review_assertions(slot, prefix=""):
             """The CLI that did not write the test maps each Then to an assertion: the designer reviews the
             implementer's route 2 tests, the implementer the designer's route 3 tests. Findings go to the writer."""
@@ -527,13 +583,20 @@ def run_init(root, brief_path, timeout_seconds=300, environment_path=None, *, se
             designer_wrote = routes[scenario["requirement"]] == "3"
             for attempt in range(1, SPEC_REVIEW_ROUNDS + 1):
                 source = path.read_text(encoding="utf-8") if path.is_file() else ""
+                seen, previous_rows = assertion_history.get(slot["check"], (set(), []))
                 mapping = call(f"assertions-{slot['check']}-{prefix}{attempt}",
                                {"phase": "acceptance_review" if designer_wrote else "assertion_review",
-                                "scenario": scenario, "path": slot["path"], "source": source}, validate_mapping)
+                                "scenario": scenario, "path": slot["path"], "source": source,
+                                "previous_review": previous_rows, "used_finding_ids": sorted(seen)}, validate_mapping)
                 line_count = len(source.splitlines())
                 if all(0 < row["line"] <= line_count and not row["finding"]
                        for row in mapping["rows"]):
                     return None
+                findings = [row for row in mapping["rows"] if row["finding"]]
+                if len(findings) == 0:
+                    raise AgentError("invalid_response", "Covered assertions must refer to lines in the module.")
+                track_findings(findings, seen)
+                assertion_history[slot["check"]] = seen, mapping["rows"]
                 if attempt == SPEC_REVIEW_ROUNDS:
                     return finish("failed", "assertions_rejected", path=slot["path"], findings=mapping["rows"])
                 if designer_wrote:

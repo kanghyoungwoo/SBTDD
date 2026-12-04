@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "inputs": ["harness", "tests", "SPEC.md", "pyproject.toml", "examples"],
+  "inputs": ["harness", "tests", "SPEC.md", "pyproject.toml", "examples", ".claude/skills/harness-workflow/SKILL.md"],
   "agent": {"workflow": "claude-codex", "code_paths": ["harness"], "test_paths": ["tests"]},
   "requirements": [
     {"id": "REQ-LINK", "description": "요구사항, 시나리오, acceptance 검사 간 연결과 계약 형식을 검증한다."},
@@ -18,6 +18,13 @@
     {"id": "REQ-RELEASE", "description": "주문·재고 예제로 다중 도메인 개발을 brief부터 qa_verified까지 모델 호출 없이 재실행해 검증하고, 기존 계약의 검증 흐름이 그대로인지 확인한다."}
   ],
   "scenarios": [
+    {"id": "SCN-HUMAN-ANSWER", "requirement": "REQ-INIT", "given": "명세 작성 중 질문이 보류되어 있다", "when": "Master가 승인한 문구로 재개한다", "then": "본문에 답을 원문으로 넣고 외부 원본을 보존한 채 다시 검수한다"},
+    {"id": "SCN-QUOTA-RESUME", "requirement": "REQ-INIT", "given": "완료 단계 이후 공급자 사용량 한도가 발생했다", "when": "한도가 풀린 뒤 재개한다", "then": "일치하는 완료 단계와 파일을 복원하고 남은 단계와 Red 확인을 실행한다"},
+    {"id": "SCN-REVIEW-IDS", "requirement": "REQ-ROLES", "given": "기존 지적에 대한 구현 재작업이 있다", "when": "수정 후 다시 검토한다", "then": "각 ID의 처리 내용을 검토자에게 전달하며 같은 ID가 두 번째로 나오면 멈춘다"},
+    {"id": "SCN-WORKTREE", "requirement": "REQ-DOMAINS", "given": "선행 요구사항이 끝난 독립 도메인이 둘 있다", "when": "jobs 2로 개발한다", "then": "별도 worktree에서 동시에 구현하고 합친 검사가 통과해야 원본에 반영한다"},
+    {"id": "SCN-BROWSER-QA", "requirement": "REQ-AUTO", "given": "브라우저 QA 대상 요구사항이 있다", "when": "독립 QA를 실행한다", "then": "대상 슬롯을 UI로 검사하고 앱을 시작할 수 없으면 browser_setup으로 중단한다"},
+    {"id": "SCN-QA-ANSWER", "requirement": "REQ-AUTO", "given": "QA 판정이 brief의 의미를 질문했다", "when": "사람 답변으로 재개한다", "then": "판정자가 답변 원문을 볼 수 있고 바뀐 지문에 맞춰 최종 검증한다"},
+    {"id": "SCN-WIKI", "requirement": "REQ-AUTO", "given": "최종 QA와 현재 입력 지문이 일치한다", "when": "검토받은 위키를 발행한다", "then": "실제 통과한 ID와 승인 사본의 diff를 사용하고 지문을 보존하며 stale 상태에서는 발행을 거부한다"},
     {"id": "SCN-VALID-TRACE", "requirement": "REQ-LINK", "given": "모든 요구사항이 시나리오와 acceptance 검사에 연결되어 있다", "when": "계약을 검사한다", "then": "연결 수와 valid 상태를 반환한다"},
     {"id": "SCN-INVALID-TRACE", "requirement": "REQ-LINK", "given": "참조가 누락되었거나 계약 형식이나 입력 경로가 잘못되었다", "when": "계약을 검사한다", "then": "원인을 포함한 오류와 종료 코드 2를 반환한다"},
     {"id": "SCN-RUN-PASS", "requirement": "REQ-RUN", "given": "통과하는 테스트 명령이 등록되어 있다", "when": "검사를 실행한다", "then": "출력과 종료 코드를 저장하고 passed를 반환한다"},
@@ -110,9 +117,9 @@
         "tests.test_cli.HarnessTests.test_corrupt_history"]
     },
     {"id": "CHK-AGENT", "kind": "acceptance", "scenarios": ["SCN-AGENT-SELECT", "SCN-AGENT-CYCLE", "SCN-AGENT-SCOPE", "SCN-AGENT-RETRY", "SCN-AGENT-QUESTION", "SCN-AGENT-REGRESSION", "SCN-AGENT-PROTOCOL"], "timeout_seconds": 180, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_agent"]},
-    {"id": "CHK-ROLES", "kind": "acceptance", "scenarios": ["SCN-ROLES-CYCLE", "SCN-ROLES-REVIEW", "SCN-ROLES-EVIDENCE", "SCN-ROLES-BOUNDARY", "SCN-ROLES-GREEN", "SCN-ROLES-PROTOCOL"], "timeout_seconds": 180, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_roles"]},
-    {"id": "CHK-INIT", "kind": "acceptance", "scenarios": ["SCN-INIT-GENERATE", "SCN-INIT-RED", "SCN-INIT-PRESERVE", "SCN-INIT-QUESTION", "SCN-INIT-HANDOFF"], "timeout_seconds": 180, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_init"]},
-    {"id": "CHK-DOMAINS", "kind": "acceptance", "scenarios": ["SCN-DOMAIN-TRACE", "SCN-DOMAIN-SCOPE", "SCN-DOMAIN-DEPENDENCY"], "timeout_seconds": 120, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_domains"]},
+    {"id": "CHK-ROLES", "kind": "acceptance", "scenarios": ["SCN-ROLES-CYCLE", "SCN-ROLES-REVIEW", "SCN-ROLES-EVIDENCE", "SCN-ROLES-BOUNDARY", "SCN-ROLES-GREEN", "SCN-ROLES-PROTOCOL", "SCN-REVIEW-IDS"], "timeout_seconds": 180, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_roles"]},
+    {"id": "CHK-INIT", "kind": "acceptance", "scenarios": ["SCN-INIT-GENERATE", "SCN-INIT-RED", "SCN-INIT-PRESERVE", "SCN-INIT-QUESTION", "SCN-INIT-HANDOFF", "SCN-HUMAN-ANSWER", "SCN-QUOTA-RESUME"], "timeout_seconds": 180, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_init"]},
+    {"id": "CHK-DOMAINS", "kind": "acceptance", "scenarios": ["SCN-DOMAIN-TRACE", "SCN-DOMAIN-SCOPE", "SCN-DOMAIN-DEPENDENCY", "SCN-WORKTREE"], "timeout_seconds": 120, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_domains"]},
     {
       "id": "CHK-SPEC-REVIEW", "kind": "acceptance", "scenarios": ["SCN-SPEC-REVIEW-LOOP", "SCN-SPEC-REVIEW-STOP", "SCN-SPEC-REVIEW-RESULTS"],
       "timeout_seconds": 180,
@@ -127,7 +134,7 @@
         "tests.test_init.InitTests.test_reject_then_detects_wrong_order_and_wrong_stock",
         "tests.test_init.InitTests.test_instructions_carry_ownership_and_complete_then_rules"]
     },
-    {"id": "CHK-AUTO", "kind": "acceptance", "scenarios": ["SCN-AUTO-FLOW", "SCN-AUTO-JUDGE", "SCN-AUTO-LIMITS", "SCN-AUTO-APPROVAL", "SCN-AUTO-TEST-OUTCOMES", "SCN-AUTO-ORDER"], "timeout_seconds": 1200, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_auto"]},
+    {"id": "CHK-AUTO", "kind": "acceptance", "scenarios": ["SCN-AUTO-FLOW", "SCN-AUTO-JUDGE", "SCN-AUTO-LIMITS", "SCN-AUTO-APPROVAL", "SCN-AUTO-TEST-OUTCOMES", "SCN-AUTO-ORDER", "SCN-BROWSER-QA", "SCN-QA-ANSWER", "SCN-WIKI"], "timeout_seconds": 1200, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_auto"]},
     {"id": "CHK-OUTPUTS", "kind": "acceptance", "scenarios": ["SCN-OUTPUT-ALLOW", "SCN-OUTPUT-PROTECT"], "timeout_seconds": 300, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_outputs"]},
     {"id": "CHK-ENVIRONMENT", "kind": "acceptance", "scenarios": ["SCN-ENV-SESSION", "SCN-ENV-DRIFT"], "timeout_seconds": 300, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_environment"]},
     {"id": "CHK-RELEASE", "kind": "acceptance", "scenarios": ["SCN-RELEASE-FLOW", "SCN-RELEASE-RED-GREEN", "SCN-RELEASE-QA", "SCN-RELEASE-REVIEW", "SCN-RELEASE-COMPAT"], "timeout_seconds": 600, "command": ["{python}", "-B", "-m", "unittest", "-v", "tests.test_release"]}

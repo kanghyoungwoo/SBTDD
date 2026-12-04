@@ -23,7 +23,8 @@ results. Return one row per result. Locate the 1-based assertion line in source;
 can support several rows. Check the Given, execution of When and observation of the actual object
 after When. Ask whether a wrong value would fail the test. For missing assertions use line 0.
 For missing, weak, mocked or irrelevant assertions describe the required change in finding.
-Use an empty finding only for a covered result."""
+Assign each finding a unique ID. Keep its ID from previous_review while it remains unresolved.
+For a covered result use an empty finding and empty id."""
 
 
 def validate_author(value):
@@ -40,10 +41,14 @@ def validate_mapping(value):
             or not isinstance(value["rows"], list) or not value["rows"]):
         raise AgentError("invalid_response", "Missing Then-to-assertion rows.")
     for row in value["rows"]:
-        if (not isinstance(row, dict) or set(row) != {"result", "line", "finding"}
+        if (not isinstance(row, dict) or set(row) != {"id", "result", "line", "finding"}
                 or not is_text(row["result"]) or type(row["line"]) is not int or row["line"] < 0
+                or not isinstance(row["id"], str) or bool(row["finding"]) != is_text(row["id"])
                 or not isinstance(row["finding"], str) or (row["line"] == 0 and not is_text(row["finding"]))):
             raise AgentError("invalid_response", "Invalid Then-to-assertion row.")
+    ids = [r["id"] for r in value["rows"] if r["finding"]]
+    if len(ids) != len(set(ids)):
+        raise AgentError("invalid_response", "Duplicate assertion finding ID.")
     return value
 
 
@@ -52,7 +57,7 @@ def object_schema(properties):
 
 
 STRING = {"type": "string"}
-ROW = object_schema({"result": STRING, "line": {"type": "integer"}, "finding": STRING})
+ROW = object_schema({"id": STRING, "result": STRING, "line": {"type": "integer"}, "finding": STRING})
 PHASES = {
     "acceptance_author": (AUTHOR, object_schema({"content": STRING, "question": STRING}), validate_author),
     "assertion_review": (REVIEW, object_schema({"rows": {"type": "array", "items": ROW}}), validate_mapping),

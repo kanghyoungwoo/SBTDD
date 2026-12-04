@@ -16,6 +16,7 @@ from .core import (HarnessError, environment_python, execute_check, fields, fing
 from .guard import changed_paths, check_integrity, mark_integrity_violation, plain_path, tree_snapshot
 from .processes import interrupt_on_term
 from .spec import run_init
+from .parallel import batches, develop_batch
 
 
 QA_SCHEMA = {
@@ -49,6 +50,9 @@ expectedFailure, mocks of the API, network, randomness or time dependence. Use f
 a tempfile.TemporaryDirectory() the test creates, or under the context's outputs patterns; never
 write anywhere else in the project. The harness saves each module at the slot's path and runs it
 from the project root.
+For a slot marked browser, exercise the local UI in every test: import browser_page from harness_browser,
+enter 'with browser_page() as page', use Playwright locators and assert the user-visible result. The page already
+shows the running app. Use the brief and UI semantics. Do not read or import the implementation.
 A slot with 'previous' and 'judgment' was judged wrong; write a corrected replacement that follows
 the brief and the sentence quoted in the judgment.
 If the brief is too ambiguous to state an expected result, return needs_input with a precise
@@ -192,11 +196,17 @@ QA_ID = re.compile(r"CHK-QA-(\d{3,})")
 QA_FILE = re.compile(r"test_qa_(\d{3,})\.py")
 
 
+def uses_browser(manifest, req):
+    config = manifest.get("browser_qa")
+    return config is not None and ("requirements" not in config or req in config["requirements"])
+
+
 def qa_covered(manifest):
     """Requirements whose independent QA is registered: a qa check linked to one of their scenarios.
     The check's ID alone proves nothing; an acceptance check may be named CHK-QA-NNN."""
     requirement_of = {s["id"]: s["requirement"] for s in manifest["scenarios"]}
-    return {requirement_of[s] for check in manifest["checks"] if check["kind"] == "qa" for s in check["scenarios"]}
+    return {requirement_of[s] for check in manifest["checks"] if check["kind"] == "qa" for s in check["scenarios"]
+            if not uses_browser(manifest, requirement_of[s]) or check.get("browser")}
 
 
 def writer_slots(prompt):
@@ -272,6 +282,8 @@ def integrity_reason(result):
     tests = result.get("tests")
     if tests is None:
         return "The QA module produced no unittest outcome report."
+    if tests.get("unexercised"):
+        return f"{tests['unexercised']} passing browser tests did not use browser_page()."
     found = [f"{tests[key]} {label}" for key, label in (("skipped", "skipped"),
                                                         ("expected_failures", "expected failure(s)"),
                                                         ("unexpected_successes", "unexpected success(es)")) if tests[key]]
@@ -308,18 +320,21 @@ def judged_failure(requirement, check_id, path, result):
 
 
 def details(result):
-    return {key: result[key] for key in ("message", "question") if key in result}
+    return {key: result[key] for key in ("message", "question", "repeated_ids", "findings", "retry_at") if key in result}
 
 
 @interrupt_on_term
-def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environment_path=None, *, settings=None):
+def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environment_path=None, *, settings=None,
+             wiki=False, jobs=1, resume_init=None):
+    require(type(jobs) is int and jobs > 0, "jobs must be a positive integer")
     require(type(max_attempts) is int and max_attempts > 0, "max-attempts must be a positive integer")
     require(type(timeout_seconds) is int and timeout_seconds > 0, "timeout-seconds must be a positive integer")
     require((root / "harness.json").exists() == (brief_path is None),
             "Use --brief to start a new project; continue an initialized project without --brief")
     require(environment_path is None or brief_path is not None,
             "--environment applies only with --brief; edit environment in harness.json for an existing project")
-    init = run_init(root, brief_path, timeout_seconds, environment_path, settings=settings) if brief_path is not None else None
+    init = (run_init(root, brief_path, timeout_seconds, environment_path, settings=settings, resume_from=resume_init)
+            if brief_path is not None else None)
     started = datetime.now(timezone.utc)
     session_id = started.strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
     directory = root / ".harness" / "auto-runs" / session_id
@@ -329,7 +344,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
               "project_root": str(root), "record": (directory / "run.json").relative_to(root).as_posix(),
               "started_at": started.isoformat(), "status": "running", "init_record": init and init["record"],
               "requirements": [], "qa_rounds": [], "qa_slots": {}, "qa_rollbacks": 0, "qa_defects": [],
-              "project_status": "unverified"}
+              "project_status": "unverified", "wiki": wiki, "jobs": jobs, "batches": [], "max_attempts": max_attempts, "timeout_seconds": timeout_seconds}
 
     def save():
         write_json(directory / "run.json", report)
@@ -354,6 +369,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
     def qa_check(manifest, requirement):
         check_id, path = slot(requirement)
         return {"id": check_id, "kind": "qa", "runner": "unittest",
+                **({"browser": True} if uses_browser(manifest, requirement["id"]) else {}),
                 "scenarios": [s["id"] for s in manifest["scenarios"] if s["requirement"] == requirement["id"]],
                 "command": ["{python}", "-B", "-m", "unittest", "discover", "-s", "qa", "-p", path[3:]]}
 
@@ -399,6 +415,7 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         draft = init_draft(root)
         brief = (root / "BRIEF.md").read_text(encoding="utf-8-sig")
         manifest = load_manifest(root)
+        report["workflow"] = manifest["agent"].get("workflow", "codex")
         requirements = manifest["requirements"]
         pinned = qa_slots(root, manifest)
         if "environment" in manifest:
@@ -416,16 +433,29 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         statuses = {status["id"]: status["status"] for status in state["requirements"]}
         # Prerequisites first, here and in QA rework; the contract array and the QA slots keep their order.
         order = requirement_order(requirements)
-        for requirement in order:
-            # A stale approval needs only a review, which waits for the final fingerprint below.
-            if statuses[requirement["id"]] == "passed" and approved(latest.get(requirement["id"]), with_review):
-                report["requirements"].append({"id": requirement["id"], "cause": "development",
-                                               "status": "already_completed"})
+        for batch in batches(order, jobs):
+            active = []
+            for item in batch:
+                req = item["id"]
+                if statuses[req] == "passed" and approved(latest.get(req), with_review):
+                    report["requirements"].append({"id": req, "cause": "development", "status": "already_completed"})
+                else:
+                    active.append(item)
+            if not active:
                 continue
-            result = develop(requirement["id"], "development", latest.get(requirement["id"]),
-                             qa_defects=unresolved_defects(root, manifest, requirement["id"]))
-            if result["status"] != "passed":
-                return finish(result["status"], result["reason"], requirement=requirement["id"], **details(result))
+            defects = {r["id"]: unresolved_defects(root, manifest, r["id"]) for r in active}
+            if len(active) == 1:
+                req = active[0]["id"]
+                result = develop(req, "development", latest.get(req), qa_defects=defects[req])
+            else:
+                report["batches"].append([r["id"] for r in active])
+                save()
+                folder = directory / f"batch-{len(report['batches'])}"
+                entries, result = develop_batch(root, manifest, active, folder, latest, defects, max_attempts, timeout_seconds)
+                report["requirements"].extend(entries)
+                save()
+            if result and result["status"] != "passed":
+                return finish(result["status"], result["reason"], requirement=result["requirement"], **details(result))
 
         qa_errors, rewrites = {}, {}
         while True:
@@ -442,7 +472,8 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
             missing = [r for r in pending if not (root / slot(r)[1]).exists()]
             if missing:
                 slots = [{"requirement": r["id"], "domain": r.get("domain"), "description": r["description"],
-                          "path": slot(r)[1], **rewrites.get(r["id"], {})} for r in missing]
+                          "path": slot(r)[1], **({"browser": True} if uses_browser(manifest, r["id"]) else {}),
+                          **rewrites.get(r["id"], {})} for r in missing]
                 response = call_qa("writer", {"phase": "qa", "slots": slots, "outputs": manifest.get("outputs", [])},
                                   folder, view)
                 if response["outcome"] == "needs_input":
@@ -477,6 +508,9 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
                                  status="needs_input", changed_files=changed)
             entry["results"] = [{key: result[key] for key in ("id", "status", "reason", "exit_code", "tests")
                                  if key in result} for result in results.values()]
+            setup_error = next((r for r in results.values() if r["reason"] == "browser_setup"), None)
+            if setup_error:
+                return finish("needs_input", "browser_setup", check=setup_error["id"], message=setup_error["stderr"])
             register([r for r in pending if results[r["id"]]["status"] == "passed"])
             failed = [r for r in pending if results[r["id"]]["status"] != "passed"]
             save()
@@ -594,7 +628,15 @@ def run_auto(root, brief_path=None, max_attempts=3, timeout_seconds=300, environ
         if current != fixed:
             report["project_status"] = "stale"
             return finish("needs_input", "inputs_changed", verification_record=record, message=message)
-        return finish("passed", "qa_verified", verification_record=record)
+        result = finish("passed", "qa_verified", verification_record=record)
+        if wiki:
+            from .wiki import run_wiki
+            publication = run_wiki(root, timeout_seconds)
+            if publication["status"] != "passed":
+                return publication
+            report["wiki_record"] = publication["record"]
+            save()
+        return result
     except AgentError as error:
         return finish(error.status, error.reason, message=str(error), **error.details)
     except (ValueError, OSError) as error:

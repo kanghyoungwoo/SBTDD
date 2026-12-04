@@ -32,6 +32,9 @@ class AgentTests(unittest.TestCase):
     def fix(self, root, context, directory, timeout):
         if context["phase"] == "implement":
             (root / "logic.py").write_text("VALUE = 2\n", encoding="utf-8")
+        if context["phase"] == "implement" and (context.get("review") or {}).get("findings"):
+            return dict(response(), resolutions=[{"id": f["id"], "action": "Kept current value"}
+                                                 for f in context["review"]["findings"]])
         return response()
 
     def test_red_green_through_verification_cli(self):

@@ -206,6 +206,43 @@ flowchart TD
 
 사람 확인을 한 번 넣으려면 `init`으로 명세까지 만들고 SPEC.md를 확인한 뒤 `--brief` 없이 `auto`를 실행합니다. `auto`는 `init`으로 만든 프로젝트에서만 동작합니다. 독립 QA가 `init`의 stub을 API 기준으로 쓰기 때문입니다.
 
+### Master 인터뷰와 중간 질문
+
+Claude Code의 `/harness-workflow`는 `init`과 `auto --brief` 전에 조건별 결과, 경계값, 오류, 전제와 제외 범위를 확인합니다. Claude가 사용자의 표현을 해당 문단에 넣고 완성된 brief를 보여주면 사람이 승인합니다. CLI에 바로 전달하는 `--brief`는 이미 확인한 문서를 사용합니다.
+
+실행이 질문에서 멈추면 Master와 답변 문구와 위치를 확인한 뒤 재개합니다. 다음 예제의 `--after`에는 현재 brief에 한 번만 나오는 줄 전체를 넣습니다. 생략하면 마지막에 새 문단을 추가합니다.
+
+```powershell
+python -B -m harness --root ../OrderStock resume --answer "재고가 부족하면 주문은 미확정 상태로 둔다." --after "주문 확정 시 재고를 예약한다."
+```
+
+`resume`은 프로젝트 안의 brief를 갱신한 뒤 중단된 명령과 설정으로 새 검증을 시작합니다. 초기화 전 프로젝트 밖에서 가져온 요청 파일은 실행 초안에서 복사합니다. 사용량 한도라면 `usage_limit`과 공급자가 알려 준 `retry_at`을 확인합니다. 해제 시각을 알면 `resume --wait`가 그 시각까지 기다립니다. 시각을 알 수 없으면 한도가 풀린 뒤 `resume`을 실행합니다.
+
+### 병렬 개발, 브라우저 QA와 위키
+
+```powershell
+python -B -m harness --root ../OrderStock auto --jobs 2 --wiki
+python -B -m harness --root ../OrderStock wiki
+```
+
+`--jobs`의 기본값은 1입니다. 값이 2 이상이고 선행 요구사항이 끝난 서로 다른 도메인이 있으면, 현재 추적 파일로 만든 임시 Git 저장소의 worktree에서 동시에 개발합니다. 합친 결과에서 해당 요구사항과 기존 통과 검사가 통과한 뒤에만 원래 프로젝트에 반영합니다. 같은 테스트 경로를 두 작업이 수정하면 `parallel_conflict`로 멈춥니다. Git은 병렬 배치에서 필요합니다.
+
+웹 UI가 있는 프로젝트는 아래와 같이 `harness.json` 또는 초기화 설정 파일에 `browser_qa`를 지정합니다. `requirements`를 생략하면 모든 요구사항의 독립 QA에 적용합니다. 해당 프로젝트의 검사 Python에 Playwright를 설치하고 Chromium을 준비합니다. 기존 Chrome이나 Edge를 쓰려면 `channel`에 `chrome` 또는 `msedge`를 지정합니다. [Playwright 설치 문서](https://playwright.dev/python/docs/library)
+
+```json
+{
+  "browser_qa": {
+    "start": ["{python}", "-m", "http.server", "{port}", "--bind", "127.0.0.1"],
+    "path": "/",
+    "requirements": ["REQ-UI"]
+  }
+}
+```
+
+Harness가 로컬 앱을 임시 포트에서 실행합니다. QA 작성자는 각 테스트에서 `from harness_browser import browser_page`와 `with browser_page() as page:`를 사용해 실제 화면을 조작하고 결과를 단언합니다. 브라우저를 사용하지 않은 통과 테스트는 `test_integrity`, 앱이나 브라우저를 시작할 수 없는 경우는 `browser_setup`으로 기록합니다.
+
+`wiki`는 최신 `qa_verified` 기록과 현재 지문이 일치할 때 `docs/wiki/README.md`를 발행합니다. 작성자는 명세 반려, 검토 지적과 처리, QA 인용·폐기 기록, 승인 사본에서 계산한 diff를 받습니다. Harness가 문서의 REQ·SCN·CHK ID를 확인하고 다른 AI가 내용을 승인합니다. 목적, 실행법, 폴더와 실행 통계는 Harness가 생성합니다. `docs/wiki`는 추적 입력 밖에 두며, 기존 문서를 사람이 편집했다면 발행 전에 알려줍니다.
+
 ### 예제: 주문 확정과 재고 예약
 
 [주문·재고 예제](examples/order_stock/README.md)는 두 도메인이 공개 API로 협력하는 brief입니다. 의도한 계약은 주문 요구사항을 계약 배열에서 먼저 두고 `depends_on`으로 재고 요구사항을 선행으로 지정하므로, `auto`는 재고 → 주문 순서로 개발합니다.
@@ -387,6 +424,8 @@ Codex 단독 흐름은 Claude 단계를 생략하며, 이미 통과한 대상은
 | `python -m harness --root PROJECT setup` | `.venv`를 새로 만들고 `environment.setup` 실행 |
 | `python -m harness --root PROJECT init --brief FILE` | 빈 프로젝트의 명세·테스트 뼈대 생성 (`--environment FILE`로 패키지·네트워크·`outputs` 지정) |
 | `python -m harness --root PROJECT agent --requirement ID` | 요구사항 하나의 구현·검증·검토 |
+| `python -m harness --root PROJECT resume [--answer TEXT] [--after LINE] [--wait]` | 최신 질문 또는 사용량 한도에서 재개 |
+| `python -m harness --root PROJECT wiki` | 최종 QA 증거로 검토받은 결과 문서 발행 |
 | `python -m harness --root PROJECT auto --brief FILE` | 새 프로젝트를 명세·개발·독립 QA·판정까지 실행 |
 | `python -m harness --root PROJECT auto` | `init`으로 만든 프로젝트를 이어서 끝까지 실행 |
 
@@ -451,6 +490,8 @@ AI 호출 자료에는 프롬프트, 응답 스키마, 응답 JSON, 표준 출�
 | `reason` | 확인할 내용 |
 | --- | --- |
 | `agent_question` | 질문에 답하고 명세의 모호한 부분 정리 |
+| `repeated_finding` | `repeated_ids`와 지적별 `resolutions`를 확인합니다. 구현 검토, 명세 검수, 검사별 단언 검토에서 같은 지적이 두 번 나오면 중단합니다. |
+| `usage_limit` | 리셋 후 `resume`하거나, `retry_at`이 있으면 `resume --wait`로 대기합니다. |
 | `assertions_rejected` | 마지막 검토의 `path`와 `findings`에서 누락된 Then 결과와 단언 줄 확인 |
 | `red_not_observed`, `scaffold_not_red` | 기대·관측 Red ID, `check_diagnostics`, `verification_record` 확인 |
 | `scope_changed`, `contract_changed` | `changed_files`와 실제 diff 검토 |
@@ -471,7 +512,7 @@ AI 호출 자료에는 프롬프트, 응답 스키마, 응답 JSON, 표준 출�
 
 SIGINT·처리 가능한 SIGTERM 또는 시간 초과 시 자식 프로세스 트리 정리를 시도합니다. `agent`, `init`, 검사 실행은 처리 가능한 중단을 기록합니다. SIGKILL이나 Windows의 강제 프로세스 종료처럼 처리할 수 없는 종료에서는 기록을 보장할 수 없습니다.
 
-중단 시 소스를 자동으로 되돌리지 않습니다. 세션 재개 기능은 없으며 다시 실행하면 현재 파일을 새로 검증합니다. `auto`는 이 성질을 이용해, 다시 실행하면 완료된 요구사항을 건너뛰고 이어갑니다. 증거 변경이 감지됐다면 영향받은 기록을 검토·복구 또는 격리한 뒤 무결성 표시를 제거하고 재검증해야 합니다.
+중단 시 소스를 자동으로 되돌리지 않습니다. `resume`은 중단 기록을 읽고 현재 파일을 새로 검증합니다. `auto`는 이 성질을 이용해, 다시 실행하면 완료된 요구사항을 건너뛰고 이어갑니다. 증거 변경이 감지됐다면 영향받은 기록을 검토·복구 또는 격리한 뒤 무결성 표시를 제거하고 재검증해야 합니다.
 
 ## Claude Code 스킬
 
@@ -519,7 +560,7 @@ python -B -m harness run --requirement REQ-RELEASE
 
 자연어 초기화는 Python 3.11 이상·표준 라이브러리·unittest 프로젝트를 대상으로 하며, `--environment`로 사람이 지정한 패키지만 추가로 쓸 수 있습니다. 기존 프로젝트의 검증은 등록된 명령을 실행하며 필요한 도구와 의존성은 사용자가 준비합니다.
 
-`agent` 한 번은 요구사항 하나를 처리하고, `auto`가 요구사항 전체와 독립 QA를 차례로 실행합니다. 같은 프로젝트의 동시 실행 조율과 병렬 개발은 지원하지 않습니다. 독립 QA의 격리는 QA에게 주는 입력 파일을 제한하는 방식이며 OS 수준 격리는 아닙니다. wiki 같은 문서화 단계는 아직 없습니다.
+`agent` 한 번은 요구사항 하나를 처리합니다. `auto`는 기본적으로 순차 개발하며 `--jobs`로 독립 도메인을 병렬 처리할 수 있습니다. 독립 QA에는 brief, 명세와 공개 API 스텁을 제공합니다.
 
 테스트 통과와 Claude 승인은 검증 근거입니다. 생성된 명세의 업무적 가정과 테스트가 실제 사용자 의도를 충분히 반영하는지는 사람이 함께 확인해야 합니다.
 

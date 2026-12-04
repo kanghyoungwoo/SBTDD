@@ -72,6 +72,7 @@ class FakeAI:
 
     def __init__(self, test, qa=None, judge=None, implementation=BUGGY, review=None, spec=None, judge_prompt=False):
         self.test = test
+        self.expected_brief = BRIEF
         self.spec = spec or specification()
         self.qa = qa or (lambda slot: GOOD[slot["requirement"]])
         self.judge = judge or (lambda failure: verdict(failure["check"], "implementation_defect", NEGATIVE_QUOTE))
@@ -97,7 +98,7 @@ class FakeAI:
             return test_roles.design()
         if phase == "review":
             return self.review(context)
-        self.test.assertEqual((root / "BRIEF.md").read_text(encoding="utf-8"), BRIEF)
+        self.test.assertEqual((root / "BRIEF.md").read_text(encoding="utf-8"), self.expected_brief)
         self.test.assertEqual((root / APP).read_text(encoding="utf-8"), STUB)
         self.test.assertFalse((root / "tests").exists())
         if phase == "qa":
@@ -134,8 +135,12 @@ class FakeAI:
         if phase == "implement":
             qa_failure = any(f["id"].startswith("CHK-QA-") for f in context["failures"])
             (root / APP).write_text(FIXED if qa_failure else self.implementation, encoding="utf-8")
-        return {"outcome": "continue", "summary": "Done", "question": "",
-                "red_check_ids": [f["id"] for f in context["failures"]]}
+        result = {"outcome": "continue", "summary": "Done", "question": "",
+                  "red_check_ids": [f["id"] for f in context["failures"]]}
+        if phase == "implement" and (context.get("review") or {}).get("findings"):
+            result["resolutions"] = [{"id": finding["id"], "action": "Restored the specified return value"}
+                                     for finding in context["review"]["findings"]]
+        return result
 
 
 class AutoTests(unittest.TestCase):
@@ -187,6 +192,39 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(checks["CHK-QA-002"]["scenarios"], ["SCN-DOUBLE"])
         self.assertIn("qa", load_manifest(self.root)["inputs"])
 
+    def test_browser_qa_uses_selected_slots_and_reports_an_unavailable_app(self):
+        fake = FakeAI(self, implementation=FIXED)
+        config = {"start": ["no-such-harness-browser-app"], "requirements": ["REQ-DOUBLE"]}
+        result = self.run_auto(fake, brief_path=self.brief, settings={"browser_qa": config})
+        self.assertEqual(result["reason"], "browser_setup", result)
+        slots = fake.contexts("qa")[0]["slots"]
+        self.assertEqual([s["requirement"] for s in slots if s.get("browser")], ["REQ-DOUBLE"])
+        self.assertEqual(result["check"], "CHK-QA-002")
+        self.assertEqual(fake.contexts("qa_judge"), [])
+
+    def test_wiki_checks_claims_and_publishes_without_changing_the_final_fingerprint(self):
+        from harness.core import HarnessError, fingerprint
+        from harness.wiki import run_wiki
+        result = self.run_auto(FakeAI(self), brief_path=self.brief)
+        before = fingerprint(self.root, load_manifest(self.root))
+        calls = []
+        def author(root, context, *args):
+            calls.append(context)
+            check = "CHK-UNKNOWN" if len(calls) == 1 else "CHK-QA-002"
+            return {"decisions": "See REQ-DOUBLE.", "retrospective": "Regression check " + check}
+        with patch("harness.wiki.invoke_codex", side_effect=author), \
+                patch("harness.wiki.invoke_claude", return_value={"verdict": "approved", "feedback": ""}):
+            wiki = run_wiki(self.root)
+        self.assertEqual(wiki["reason"], "wiki_published", wiki)
+        self.assertIn("CHK-UNKNOWN", calls[1]["feedback"])
+        self.assertEqual(wiki["auto_record"], result["record"])
+        self.assertIn("CHK-QA-002", (self.root / wiki["path"]).read_text(encoding="utf-8"))
+        self.assertTrue(any(record.get("diff") for record in calls[0]["history"]))
+        self.assertEqual(fingerprint(self.root, load_manifest(self.root)), before)
+        (self.root / APP).write_text(BUGGY, encoding="utf-8")
+        with self.assertRaisesRegex(HarnessError, "stale"):
+            run_wiki(self.root)
+
     def test_qa_error_is_discarded_with_evidence_and_rewritten(self):
         fake = FakeAI(self, implementation=FIXED,
                       qa=lambda slot: WRONG_VALUE if slot["requirement"] == "REQ-VALUE" and "previous" not in slot
@@ -235,6 +273,21 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(resumed.phases("claude")[0], "qa_judge")
         self.assertNotIn("qa", resumed.phases("claude"))
         self.assertEqual((self.root / APP).read_text(encoding="utf-8"), FIXED)
+
+    def test_qa_answer_reaches_the_judge_verbatim_and_rechecks_the_project(self):
+        from harness.resume import run_resume
+        fake = FakeAI(self, judge=lambda failure: verdict(failure["check"], "needs_input"))
+        self.assertEqual(self.run_auto(fake, brief_path=self.brief)["reason"], "qa_question")
+        clarified = FakeAI(self)
+        answer = "음수 입력도 반드시 두 배로 반환한다."
+        clarified.expected_brief = BRIEF + "\n" + answer + "\n"
+        with patch("harness.auto.invoke_claude", side_effect=clarified.claude), \
+                patch("harness.claude.invoke_claude", side_effect=clarified.claude), \
+                patch("harness.agent.invoke_codex", side_effect=clarified.codex):
+            result = run_resume(self.root, answer)
+        self.assertEqual(result["reason"], "qa_verified", result)
+        self.assertIn("qa_judge", clarified.phases("claude"))
+        self.assertEqual((self.root / "BRIEF.md").read_text(encoding="utf-8"), clarified.expected_brief)
 
     def reverse_requirements(self):
         manifest = json.loads((self.root / "harness.json").read_text(encoding="utf-8"))

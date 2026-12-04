@@ -1,4 +1,5 @@
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 import hashlib
@@ -99,6 +100,10 @@ class Result(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.outcomes = []
+    def startTest(self, test):
+        super().startTest(test)
+        global active_test_id
+        active_test_id = test.id()
     def note(self, test, outcome, err=None, values=None):
         item = {"test": test.id(), "outcome": outcome}
         if err is not None:
@@ -135,7 +140,9 @@ class Runner(unittest.TextTestRunner):
     def run(self, test):
         result = super().run(test)
         with open(os.environ["HARNESS_UNITTEST_REPORT"], "w", encoding="utf-8") as report:
-            json.dump({"run": result.testsRun, "outcomes": result.outcomes}, report)
+            json.dump({"run": result.testsRun, "outcomes": result.outcomes,
+                       "unexercised": [o["test"] for o in result.outcomes if o["outcome"] == "passed"
+                                       and o["test"] not in browser_tests] if "browser_tests" in globals() else []}, report)
         return result
 
 unittest.main(module=None, argv=["python -m unittest", *sys.argv[1:]], testRunner=Runner)
@@ -193,6 +200,20 @@ def validate_environment(environment):
         text_list(command, "environment.setup command")
     timeout = environment.get("timeout_seconds", 600)
     require(type(timeout) is int and timeout > 0, "environment.timeout_seconds must be a positive integer")
+
+
+def validate_browser(config):
+    fields(config, {"start"}, {"path", "requirements", "channel", "timeout_seconds"}, "browser_qa")
+    text_list(config["start"], "browser_qa.start")
+    path = config.get("path", "/")
+    require(is_text(path) and path.startswith("/") and not path.startswith("//") and "\\" not in path,
+            "browser_qa.path must be an absolute local URL path")
+    if "requirements" in config:
+        text_list(config["requirements"], "browser_qa.requirements")
+    if "channel" in config:
+        require(config["channel"] in ("chromium", "chrome", "msedge"), "Unknown Chromium channel")
+    timeout = config.get("timeout_seconds", 30)
+    require(type(timeout) is int and timeout > 0, "browser_qa.timeout_seconds must be a positive integer")
 
 
 def validate_outputs(outputs):
@@ -255,7 +276,7 @@ def requirement_order(requirements):
 def load_manifest(root):
     data = read_json(root / "harness.json")
     fields(data, {"version", "inputs", "requirements", "scenarios", "checks"},
-           {"agent", "domains", "environment", "outputs"}, "harness.json")
+           {"agent", "domains", "environment", "outputs", "browser_qa"}, "harness.json")
     if "environment" in data:
         validate_environment(data["environment"])
     if "outputs" in data:
@@ -266,7 +287,7 @@ def load_manifest(root):
         "domains": ({"id", "description", "code_paths"}, set()),
         "requirements": ({"id", "description"}, {"domain", "depends_on", "route", "route_reason"}),
         "scenarios": ({"id", "requirement", "given", "when", "then"}, set()),
-        "checks": ({"id", "kind", "scenarios", "command"}, {"timeout_seconds", "runner"}),
+        "checks": ({"id", "kind", "scenarios", "command"}, {"timeout_seconds", "runner", "browser"}),
     }
     indexes = {}
     all_ids = set()
@@ -285,6 +306,10 @@ def load_manifest(root):
             require(item["id"] not in all_ids, f"duplicate ID: {item['id']}")
             all_ids.add(item["id"])
             indexes[name][item["id"]] = item
+    if "browser_qa" in data:
+        validate_browser(data["browser_qa"])
+        require(set(data["browser_qa"].get("requirements", [])) <= indexes["requirements"].keys(),
+                "browser_qa references an unknown requirement")
     for scenario in data["scenarios"]:
         require(scenario["requirement"] in indexes["requirements"],
                 f"{scenario['id']}: unknown requirement {scenario['requirement']}")
@@ -294,6 +319,9 @@ def load_manifest(root):
         text_list(check["command"], f"{check['id']}.command")
         timeout = check.get("timeout_seconds", 30)
         require(type(timeout) is int and timeout > 0, f"{check['id']}: timeout_seconds must be a positive integer")
+        if "browser" in check:
+            require(check["browser"] is True and check["kind"] == "qa" and check.get("runner") == "unittest"
+                    and "browser_qa" in data, "Browser checks require browser_qa and the QA unittest runner")
         if "runner" in check:
             require(check["runner"] == "unittest", f"{check['id']}: runner must be unittest")
             require(check["command"][0] == "{python}" and unittest_module(check["command"]) is not None,
@@ -492,7 +520,7 @@ def validate_models(models):
 def read_settings_file(path):
     """Human-written environment and model settings for init and auto."""
     data = read_json(path)
-    fields(data, set(), {"setup", "timeout_seconds", "network", "outputs", "workflow", "models"}, "settings file")
+    fields(data, set(), {"setup", "timeout_seconds", "network", "outputs", "workflow", "models", "browser_qa"}, "settings file")
     require(bool(data), "settings file: provide at least one setting")
     settings = {"network": data.get("network", False)}
     require(type(settings["network"]) is bool, "settings file: network must be true or false")
@@ -502,6 +530,9 @@ def read_settings_file(path):
     if "models" in data:
         validate_models(data["models"])
         settings["models"] = data["models"]
+    if "browser_qa" in data:
+        validate_browser(data["browser_qa"])
+        settings["browser_qa"] = data["browser_qa"]
     if "setup" in data or "timeout_seconds" in data:
         settings["environment"] = {key: data[key] for key in ("setup", "timeout_seconds") if key in data}
         validate_environment(settings["environment"])
@@ -523,6 +554,8 @@ def unittest_report(path):
     data = json.loads(text)
     counts = Counter(item["outcome"] for item in data["outcomes"])
     tests = {"run": data["run"], **{key: counts[outcome] for outcome, key in TEST_COUNTS.items()}}
+    if data.get("unexercised"):
+        tests["unexercised"] = len(data["unexercised"])
     return tests, [item for item in data["outcomes"] if item["outcome"] != "passed"]
 
 
@@ -534,7 +567,11 @@ def execute_check(root, check, python=None):
     if check.get("runner") == "unittest":
         # Harness-generated checks: the same unittest run, plus per-test outcomes written outside the project.
         index = unittest_module(command)
-        executed = [*command[:index], "-c", UNITTEST_RUNNER, *command[index + 2:]]
+        runner = UNITTEST_RUNNER
+        if check.get("browser"):
+            from .browser import BOOTSTRAP
+            runner = runner.replace("unittest.main(module=None", BOOTSTRAP + "\nunittest.main(module=None")
+        executed = [*command[:index], "-c", runner, *command[index + 2:]]
         handle, name = tempfile.mkstemp(prefix="harness-unittest-", suffix=".json")
         os.close(handle)
         report = Path(name)
@@ -542,10 +579,13 @@ def execute_check(root, check, python=None):
         result["runner"] = "unittest"
     started = time.monotonic()
     try:
-        process = run_command(
-            executed, cwd=root, text=True, encoding="utf-8", errors="replace",
-            timeout=check.get("timeout_seconds", 30), env=environment,
-        )
+        server = nullcontext({})
+        if check.get("browser"):
+            from .browser import application
+            server = application(root, read_json(root / "harness.json")["browser_qa"], python or sys.executable)
+        with server as browser_env:
+            process = run_command(executed, cwd=root, text=True, encoding="utf-8", errors="replace",
+                                  timeout=check.get("timeout_seconds", 30), env={**environment, **browser_env})
         result.update(exit_code=process.returncode, stdout=process.stdout, stderr=process.stderr,
                       status="passed" if process.returncode == 0 else "failed")
     except subprocess.TimeoutExpired as error:
@@ -553,7 +593,9 @@ def execute_check(root, check, python=None):
             return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
         result.update(reason="timeout", stdout=decode(error.stdout), stderr=decode(error.stderr))
     except OSError as error:
-        result.update(reason="launch_error", stderr=str(error))
+        result.update(reason="browser_setup" if check.get("browser") else "launch_error", stderr=str(error))
+    if check.get("browser") and result["exit_code"] == 2 and "HARNESS_BROWSER_SETUP:" in result["stderr"]:
+        result["reason"] = "browser_setup"
     result["duration_seconds"] = round(time.monotonic() - started, 3)
     if report is not None:
         summary = unittest_report(report)
@@ -569,7 +611,7 @@ def execute_check(root, check, python=None):
 
 def integrity_broken(tests):
     empty = tests["run"] == 0 and not tests["load_errors"] and not tests["errors"]
-    return bool(empty or tests["skipped"] or tests["expected_failures"] or tests["unexpected_successes"])
+    return bool(empty or tests.get("unexercised") or tests["skipped"] or tests["expected_failures"] or tests["unexpected_successes"])
 
 
 @interrupt_on_term

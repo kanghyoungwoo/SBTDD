@@ -24,6 +24,29 @@ class DomainContractTests(unittest.TestCase):
         self.manifest["requirements"][1]["domain"] = "DOM-OTHER"
         self.save()
 
+    def test_independent_worktrees_merge_uncommitted_inputs_and_verify_together(self):
+        from threading import Barrier
+        from harness.parallel import develop_batch
+        (self.root / "other.py").write_text("VALUE = 3\n", encoding="utf-8")
+        barrier = Barrier(2)
+        def build(lane, context, *args):
+            self.assertTrue((lane / ".git").is_file())
+            if context["phase"] == "tests":
+                return test_agent.response(red_check_ids=[c["id"] for c in context["checks"]])
+            barrier.wait(timeout=30)
+            (lane / context["code_paths"][0]).write_text("VALUE = 2\n", encoding="utf-8")
+            return test_agent.response()
+        folder = self.root / ".harness" / "batch"
+        folder.parent.mkdir(exist_ok=True)
+        with patch("harness.agent.invoke_codex", side_effect=build):
+            entries, stop = develop_batch(self.root, self.manifest, self.manifest["requirements"], folder, {},
+                                         {"REQ-1": [], "REQ-2": []}, 3, 60)
+        self.assertIsNone(stop, stop)
+        self.assertEqual(len(entries), 2)
+        self.assertTrue(all((self.root / e["record"]).is_file() for e in entries))
+        self.assertEqual(self.cli("run")["status"], "passed")
+        self.assertFalse((self.root / ".git").exists())
+
     def test_domains_are_valid(self):
         self.assertEqual(self.cli("check")["status"], "valid")
 
